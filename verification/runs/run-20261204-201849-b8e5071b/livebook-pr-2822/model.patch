@@ -1,0 +1,195 @@
+diff --git a/lib/livebook/runtime/evaluator.ex b/lib/livebook/runtime/evaluator.ex
+index 2343b84..1532c03 100644
+--- a/lib/livebook/runtime/evaluator.ex
++++ b/lib/livebook/runtime/evaluator.ex
+@@ -464,12 +464,31 @@ defmodule Livebook.Runtime.Evaluator do
+             delete_module(module)
+           end
+ 
++          # We revert the process dictionary to the state from before the
++          # evaluation, so that the failed evaluation does not leave any
++          # changes behind
++          set_pdict(context, state.ignored_pdict_keys)
++
+           result = {:error, kind, error, stacktrace}
+           identifiers_used = :unknown
+           identifiers_defined = %{}
+           identifier_definitions = []
+-          # Empty context
+-          new_context = initial_context()
++
++          # Empty context, apart from the imports and the process dictionary,
++          # which are not tracked incrementally, so we keep the ones that were
++          # in effect before the evaluation
++          empty_context = initial_context()
++
++          new_context = %{
++            empty_context
++            | env: %{
++                empty_context.env
++                | functions: context.env.functions,
++                  macros: context.env.macros
++              },
++              pdict: current_pdict(state)
++          }
++
+           {new_context, result, identifiers_used, identifiers_defined, identifier_definitions}
+       end
+ 
+diff --git a/test/livebook/runtime/evaluator_test.exs b/test/livebook/runtime/evaluator_test.exs
+index 6d2fe89..108f556 100644
+--- a/test/livebook/runtime/evaluator_test.exs
++++ b/test/livebook/runtime/evaluator_test.exs
+@@ -362,6 +362,152 @@ defmodule Livebook.Runtime.EvaluatorTest do
+                       metadata()}
+     end
+ 
++    test "in case of an error the failed evaluation does not affect the following evaluations",
++         %{evaluator: evaluator} do
++      code1 = """
++      x = 2
++
++      alias Enum, as: E
++
++      require Integer
++
++      import String, only: [upcase: 1]
++
++      import ExUnit.Assertions
++
++      Process.put(:x, 1)
++      Process.put(:y, 1)
++
++      :rand.seed(:exsss, {1, 2, 3})
++      """
++
++      code2 = """
++      require Path
++
++      import Enum, only: [map: 2]
++
++      Process.put(:z, 1)
++      Process.delete(:y)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedContextModule do
++      end
++
++      assert false
++      """
++
++      code3 = """
++      assert is_binary(upcase("hey"))
++
++      x * Process.get(:x) + if(is_tuple(Process.get(:rand_seed)), do: 0, else: 100)
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      # The modules defined by the failed evaluation are not left loaded
++
++      refute Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.FailedContextModule)
++
++      # The failed evaluation contributes nothing to the context, so the following
++      # evaluation sees exactly what the successful one defined
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2, :code_1])
++
++      assert Enum.sort(context.binding) == [x: 2]
++      assert context.env.aliases == [{E, Enum}]
++      assert Integer in context.env.requires
++      refute Path in context.env.requires
++      assert context.env.versioned_vars == %{{:x, nil} => 0}
++      assert context.env.context_modules == []
++      assert {String, [upcase: 1]} in context.env.functions
++      refute Keyword.has_key?(context.env.functions, Enum)
++      assert Keyword.has_key?(context.env.macros, ExUnit.Assertions)
++
++      # The process dictionary changes of the failed evaluation are reverted. Note
++      # that the random seed is shared between evaluations, so it's not tracked
++      # per cell and is kept as is
++
++      assert context.pdict == %{x: 1, y: 1}
++      refute Map.has_key?(context.pdict, :rand_seed)
++
++      {:dictionary, dictionary} = Process.info(evaluator.pid, :dictionary)
++      pdict_keys = for {key, _value} <- dictionary, do: key
++
++      refute :z in pdict_keys
++      assert :y in pdict_keys
++      assert :rand_seed in pdict_keys
++
++      Evaluator.evaluate_code(evaluator, :elixir, code3, :code_3, [:code_2, :code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_3, terminal_text(ansi_number(2)),
++                      metadata()}
++    end
++
++    test "in case of an error the resulting context keeps imports and process dictionary",
++         %{evaluator: evaluator} do
++      code1 = """
++      import String, only: [upcase: 1]
++
++      Process.put(:x, 1)
++      """
++
++      code2 = """
++      require Path
++
++      import Enum, only: [map: 2]
++
++      Process.put(:y, 2)
++      Process.delete(:x)
++
++      raise "failed"
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      # The failed evaluation is recorded with an empty context, but the imports
++      # and the process dictionary are the ones from before it run
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2])
++      parent_context = Evaluator.get_evaluation_context(evaluator, [:code_1])
++
++      assert context.binding == []
++      assert context.env.aliases == []
++      assert context.env.versioned_vars == %{}
++      assert context.env.context_modules == []
++      refute Path in context.env.requires
++      refute Enum in context.env.requires
++      assert {String, [upcase: 1]} in context.env.functions
++      refute Keyword.has_key?(context.env.functions, Enum)
++      assert context.env.functions == parent_context.env.functions
++      assert context.env.macros == parent_context.env.macros
++      assert context.pdict == %{x: 1}
++
++      # Which means that an evaluation with the failed one as the only parent
++      # can still use the imports and process dictionary values
++
++      Evaluator.evaluate_code(
++        evaluator,
++        :elixir,
++        "if is_binary(upcase(\"hey\")), do: Process.get(:x), else: 0",
++        :code_3,
++        [:code_2]
++      )
++
++      assert_receive {:runtime_evaluation_response, :code_3, terminal_text(ansi_number(1)),
++                      metadata()}
++    end
++
+     test "given file option sets it in evaluation environment", %{evaluator: evaluator} do
+       code = """
+       __DIR__

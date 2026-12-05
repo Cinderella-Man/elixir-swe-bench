@@ -1,0 +1,1480 @@
+diff --git a/docs/architecture/mentions.md b/docs/architecture/mentions.md
+index 3f1e93a..726e482 100644
+--- a/docs/architecture/mentions.md
++++ b/docs/architecture/mentions.md
+@@ -239,10 +239,59 @@ arm), so it counts toward the unread badge and survives a reload. The
+ notifications LiveView shows the before/after handles and links the rewritten
+ posts (the newest five, plus an "and N more" count).
+ 
++## The @-picker: suggestions and the handle check
++
++Typing `@` in the composer asks the server two questions, both about the member
++who is writing. Both live under `/system/mentions/` (profiles own the root
++paths) on the `:settings_pipe`, so a visitor who is not signed in gets the usual
++redirect to the home page rather than JSON, and neither one ever answers an
++error for a strange query — this runs on every keystroke, so refusing to answer
++is worse than answering with nothing.
++
++`GET /system/mentions/suggest?q=` → `Vutuv.Mentions.suggest/3` answers with
++`{"results": [%{kind, handle, name, avatar, initials}]}`, at most eight rows.
++Members and pages are ranked **together**: follows first (a muted follow still
++counts — muting hides the posts, not the person), then a handle that starts with
++the term before a name that merely contains it, then name, then handle. Names
++are a member's first + last without honorifics (the *row* carries them, the
++*order* does not), and the last two arms compare lowercased strings **by Unicode
++code point**, which is `COLLATE "C"` in SQL and plain binary comparison in the
++merge — the database's own collation drops spaces and folds accents, and would
++rank `adam bee` before `ada zed` and `émile` before `zoe`. Both kinds are ordered
++and cut at `limit` in the database, and the top `limit` of the two cut lists is
++the global top `limit`, which is what keeps one keystroke bounded.
++
++Never offered: the viewer, either direction of a block (a block only exists
++between members, so it can never hide a page), a member who is unconfirmed (a
++legacy `NULL` flag counts as confirmed) or hidden by moderation, and a page with
++no root handle or not publicly visible. Every exclusion runs in SQL, before the
++limit, so a refused account never uses up a place. The term is normalized by the
++site-wide `Handles.normalize/1` and matched **literally**: `%`, `_` and `\` are
++escaped, never wildcards.
++
++`GET /system/mentions/check?handles=a,b` → `Vutuv.Mentions.check_handles/1`
++answers `{"known": [...], "checked": [...]}`: the first fifty distinct
++normalized handles, and of those the ones the renderer will turn into links.
++That second half is asked **of the renderer**, not re-derived — a member's handle
++links whatever their state (the profile decides what it shows), a page's only
++while it is publicly visible, and a handle Markdown takes apart on the way links
++never: `_` marks emphasis, so `@max_mustermann_` reaches the entity pass as
++`@max` plus an emphasised `mustermann`. Re-deriving Earmark's emphasis rules in
++the context would be one Earmark upgrade away from promising a link the page
++will not draw. Handles nobody holds are cut by the two batched lookups first,
++because asking Earmark about those would cost a parse to learn what an index
++already knows.
++
++This is deliberately narrower than the save-time existence check next door: a
++post may still mention a page nobody may visit — the save accepts it, the handle
++is simply not resolved, because the reader could not follow it. Neither endpoint
++touches the five-mentions-per-post cap or what the renderer links.
++
+ ## Key files & tests
+ 
+ - `lib/vutuv/mentions.ex` — the chokepoint (grammar, rewrite, validation, scan,
+-  `mentioned_users/2`).
++  `mentioned_users/2`, and the picker's `suggest/3` + `check_handles/1`).
++- `lib/vutuv_web/controllers/mention_controller.ex` — the two JSON endpoints.
+ - `lib/vutuv/posts.ex` — `sync_mentions/1`, the `post_mentions` reconcile.
+ - `lib/vutuv/posts/post_mention.ex` — the resolved index row.
+ - `lib/vutuv/activity.ex` — `mention_events/1` + the `"mention"` feed source.
+@@ -255,5 +304,7 @@ posts (the newest five, plus an "and N more" count).
+   `mention_existence_test.exs`,
+   `mention_limit_test.exs`,
+   `mention_notifications_test.exs`, `handle_availability_test.exs`,
++  `mention_suggest_test.exs`, `mention_check_test.exs`,
++  `vutuv_web/mention_endpoint_test.exs`,
+   `accounts/handle_change_propagation_test.exs`,
+   `vutuv_web/live/handle_change_notification_test.exs`.
+diff --git a/lib/vutuv/mentions.ex b/lib/vutuv/mentions.ex
+index e937184..36c8187 100644
+--- a/lib/vutuv/mentions.ex
++++ b/lib/vutuv/mentions.ex
+@@ -4,7 +4,7 @@ defmodule Vutuv.Mentions do
+ 
+   A mention is plain text `@handle` inside a Markdown body — nothing structured
+   is stored, it becomes a profile link only at render time
+-  (`VutuvWeb.Markdown`). Five concerns therefore have to agree on *what counts
++  (`VutuvWeb.Markdown`). Six concerns therefore have to agree on *what counts
+   as a mention*, so they share one definition here:
+ 
+     * **Rendering** — `VutuvWeb.Markdown` links each local `@handle` and calls
+@@ -33,6 +33,11 @@ defmodule Vutuv.Mentions do
+       new handle is only claimable when it is used in no content
+       (`used_in_content?/1`), so a rename cannot hijack someone else's existing
+       `@new` links.
++    * **The editor's `@`-picker** — `suggest/3` offers the accounts a half-typed
++      handle could mean, and `check_handles/1` answers which handles in a draft
++      the renderer really will link. The second one is only trustworthy because
++      it asks `VutuvWeb.Markdown` itself rather than re-deriving what Markdown
++      does to a handle on the way to the entity pass.
+ 
+   What counts is decided by the **host**, not by the shape (issue #1560).
+   `@handle` and `@handle@<our own host>` name the same member — the second is
+@@ -57,7 +62,12 @@ defmodule Vutuv.Mentions do
+ 
+   import Ecto.Query
+ 
++  import Vutuv.Moderation.Query, only: [account_confirmed_row: 1, account_hidden_row: 1]
++  import Vutuv.Organizations.Query, only: [organization_public_row: 1]
++  import Vutuv.SearchText, only: [contains: 1, escape_like: 1, name_ilike: 3]
++
+   alias Ecto.Changeset
++  alias Vutuv.Accounts
+   alias Vutuv.Accounts.User
+   alias Vutuv.Ads.Ad
+   alias Vutuv.Chat.Message
+@@ -71,6 +81,8 @@ defmodule Vutuv.Mentions do
+   alias Vutuv.Profiles.WorkExperience
+   alias Vutuv.Repo
+   alias Vutuv.SearchText
++  alias Vutuv.Social
++  alias VutuvWeb.Markdown
+ 
+   # The canonical `@`/`#` entity grammar. It lives here (not in the renderer) so
+   # rendering, validation and rewriting share ONE definition; `VutuvWeb.Markdown`
+@@ -138,6 +150,66 @@ defmodule Vutuv.Mentions do
+   # a mailing tool.
+   @max_post_mentions 5
+ 
++  # The `@`-picker's three constants (issue: the editor's mention suggester).
++  #
++  # Two characters is where typing a handle stops being a coin flip: one letter
++  # matches a large part of the membership and says nothing about who is meant.
++  @min_suggest_term 2
++  # Enough to fill the picker's visible list without scrolling.
++  @default_suggest_limit 8
++  # A draft is checked as it is written, so the list of handles a request may
++  # name is capped — the answer costs one pair of queries per call, but a
++  # hand-crafted body could otherwise carry thousands.
++  @max_checked_handles 50
++
++  # Suggestion ranking, "is the viewer following this account". A muted follow
++  # counts: muting drops the followee's posts out of the feed, it does not say
++  # "never mention them". `followee_id` and `followee_organization_id` are the
++  # nullable pair of issue #1336, so each kind asks about its own column — an
++  # EXISTS, never a `NOT IN`, because both columns are nullable and one NULL in
++  # an `IN` list would make the predicate false for every row.
++  @followed_member_sql """
++  EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followee_id = ?)
++  """
++
++  @followed_page_sql """
++  EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followee_organization_id = ?)
++  """
++
++  # The rank tiebreakers, lowercased and compared **byte-wise** — `COLLATE "C"`
++  # is not decoration. The database's own collation is a linguistic one, which
++  # drops spaces and punctuation at its primary level and folds `é` to `e`, so
++  # it would rank "adam bee" before "ada zed" and "émile" before "zoe". The
++  # picker's rule is code points in order, spaces included, and the byte order
++  # of UTF-8 *is* code-point order — the same order Elixir compares binaries
++  # with, which is what the merge of the two kinds does in memory.
++  @code_point_sql ~s|lower(coalesce(?, '')) COLLATE "C"|
++  # A member's ranking name: first + " " + last, honorifics left out (a picker
++  # offering "Dr. Ada Lovelace" under D would be its own complaint).
++  # `concat_ws` skips the NULLs `nullif` produces for a blank part, so one
++  # missing half never leaves a stray space behind.
++  @member_name_sql """
++  lower(concat_ws(' ', nullif(coalesce(?, ''), ''), nullif(coalesce(?, ''), ''))) COLLATE "C"
++  """
++
++  # The picker's row needs the display name (honorifics included, for the chip)
++  # and everything the avatar URL is built from — the fingerprint, and
++  # `updated_at` for the legacy `?v=` scheme (see `User.listing_fields/0`).
++  @suggest_user_fields [
++    :id,
++    :username,
++    :first_name,
++    :last_name,
++    :honorific_prefix,
++    :honorific_suffix,
++    :avatar,
++    :avatar_fingerprint,
++    :avatar_moderation,
++    :updated_at
++  ]
++
++  @suggest_page_fields [:id, :name, :slug, :username, :logo]
++
+   @doc "The canonical entity regex, so the renderer shares this module's grammar."
+   def entity_regex, do: @entity
+ 
+@@ -281,6 +353,244 @@ defmodule Vutuv.Mentions do
+     end
+   end
+ 
++  ## The editor's @-picker ---------------------------------------------------
++
++  @doc "Shortest normalized term `suggest/3` answers; below it, it says nothing."
++  def min_suggest_term, do: @min_suggest_term
++
++  @doc "How many accounts `suggest/3` offers when the caller does not pick a number."
++  def default_suggest_limit, do: @default_suggest_limit
++
++  @doc "How many distinct handles `check_handles/1` ever looks at in one call."
++  def max_checked_handles, do: @max_checked_handles
++
++  @doc """
++  The accounts to offer for a half-typed `@handle`, best match first.
++
++  Members and pages are ranked **together**, in one order:
++
++    1. accounts the viewer follows first (a muted follow still counts — muting
++       hides the posts, it does not hide the person);
++    2. within each of those two groups, a handle that **starts with** the term
++       before a name that merely contains it;
++    3. then by name, ignoring case — a member's first and last name joined by
++       one space, honorifics out, a page's own name;
++    4. then by handle.
++
++  Steps 3 and 4 compare lowercased strings **by Unicode code point**, spaces
++  and punctuation counting like any other character, so `"ada zed"` outranks
++  `"adam bee"` (a space precedes `m`) and `"max_b"` outranks `"maxa"` (`_`
++  precedes `a`). That is deliberately not the database's collation, which drops
++  the space and folds the accent — see `@code_point_sql`.
++
++  The term is normalized like every other typed handle (`Handles.normalize/1`:
++  trimmed, a leading `@` dropped, lowercased), is matched **literally** (`%`,
++  `_` and `\\` are escaped, never wildcards) and has to leave at least
++  `min_suggest_term/0` characters behind — one letter matches half the site and
++  names nobody.
++
++  Never offered: the viewer, a member blocked in either direction, a member who
++  is unconfirmed (a legacy `NULL` flag counts as confirmed) or hidden by
++  moderation, and a page without a root handle or not publicly visible. The
++  exclusions and the whole ranking run **before** `limit` is taken, so an
++  account that would have been refused never uses up a place.
++  """
++  def suggest(viewer, term, limit \\ @default_suggest_limit)
++
++  def suggest(%User{} = viewer, term, limit) do
++    needle = normalize(term)
++
++    if String.length(needle) >= @min_suggest_term do
++      rank_suggestions(viewer, needle, clamp_limit(limit))
++    else
++      []
++    end
++  end
++
++  def suggest(_viewer, _term, _limit), do: []
++
++  # Both kinds are ordered by the same key in the database and cut at `limit`
++  # there; the top `limit` of the merged list is then exactly the global top
++  # `limit`, because a row outside one kind's own top `limit` cannot be inside
++  # the union's. That is what keeps one keystroke bounded on a large
++  # installation, where `"ma"` matches a great many people.
++  defp rank_suggestions(viewer, needle, limit) do
++    prefix = escape_like(needle) <> "%"
++    inside = contains(needle)
++
++    (member_suggestions(viewer, prefix, inside, limit) ++
++       page_suggestions(viewer, prefix, inside, limit))
++    |> Enum.sort_by(&rank_key/1)
++    |> Enum.map(& &1.account)
++    |> Enum.take(limit)
++  end
++
++  # Ascending, so each "better first" arm is inverted: a followed account sorts
++  # ahead on `false`, a handle-prefix match ahead of a name-only one. The name
++  # and the handle are the strings the database already compared (it handed them
++  # back), so the merge in memory cannot disagree with the order it was cut by.
++  defp rank_key(row) do
++    {!row.followed, !row.handle_prefix, row.name, row.handle}
++  end
++
++  defp member_suggestions(%User{id: viewer_id}, prefix, inside, limit) do
++    blocked = blocked_against(viewer_id)
++
++    from(u in User,
++      where: u.id != ^viewer_id,
++      where: account_confirmed_row(u) and not account_hidden_row(u),
++      where: u.id not in subquery(blocked),
++      where:
++        ilike(u.username, ^prefix) or
++          name_ilike(u.first_name, u.last_name, ^inside),
++      order_by: [
++        desc: fragment(@followed_member_sql, type(^viewer_id, Vutuv.UUIDv7), u.id),
++        desc: ilike(u.username, ^prefix),
++        asc: fragment(@member_name_sql, u.first_name, u.last_name),
++        asc: fragment(@code_point_sql, u.username)
++      ],
++      limit: ^limit,
++      select: %{
++        account: struct(u, ^@suggest_user_fields),
++        followed: fragment(@followed_member_sql, type(^viewer_id, Vutuv.UUIDv7), u.id),
++        handle_prefix: ilike(u.username, ^prefix),
++        name: fragment(@member_name_sql, u.first_name, u.last_name),
++        handle: fragment(@code_point_sql, u.username)
++      }
++    )
++    |> Repo.all()
++  end
++
++  defp page_suggestions(%User{id: viewer_id}, prefix, inside, limit) do
++    # `organization_public_row/1` is the renderer's own gate, and the reason it
++    # applies here too is the promise the row makes: offering a page is
++    # promising its profile opens, and a frozen or pending page turns the reader
++    # away. A page without a root handle is not even addressable as `@handle`.
++    from(o in Organization,
++      where: not is_nil(o.username),
++      where: organization_public_row(o),
++      where: ilike(o.username, ^prefix) or ilike(o.name, ^inside),
++      order_by: [
++        desc: fragment(@followed_page_sql, type(^viewer_id, Vutuv.UUIDv7), o.id),
++        desc: ilike(o.username, ^prefix),
++        asc: fragment(@code_point_sql, o.name),
++        asc: fragment(@code_point_sql, o.username)
++      ],
++      limit: ^limit,
++      select: %{
++        account: struct(o, ^@suggest_page_fields),
++        followed: fragment(@followed_page_sql, type(^viewer_id, Vutuv.UUIDv7), o.id),
++        handle_prefix: ilike(o.username, ^prefix),
++        name: fragment(@code_point_sql, o.name),
++        handle: fragment(@code_point_sql, o.username)
++      }
++    )
++    |> Repo.all()
++  end
++
++  # One id list, both directions of a block, built on the shared
++  # `Social.blocks_involving/1` — the same spelling `Vutuv.Activity` uses for the
++  # mention feed, so the picker and the notification list agree on what a block
++  # means. Blocks exist only between members, so this never runs for a page.
++  # `type/2` inside the fragment is required: a fragment cannot infer a UUIDv7
++  # parameter's type.
++  defp blocked_against(viewer_id) do
++    viewer_id
++    |> Social.blocks_involving()
++    |> select(
++      [b],
++      fragment(
++        "CASE WHEN ? = ? THEN ? ELSE ? END",
++        b.blocker_id,
++        type(^viewer_id, Vutuv.UUIDv7),
++        b.blocked_id,
++        b.blocker_id
++      )
++    )
++  end
++
++  defp clamp_limit(limit) when is_integer(limit) and limit > 0, do: limit
++  defp clamp_limit(_limit), do: @default_suggest_limit
++
++  @doc """
++  Which of `handles` the Markdown renderer will turn into a mention link.
++
++  Returns `{checked, resolved}`:
++
++    * `checked` — every handle normalized (`Handles.normalize/1`, the same rule
++      as a typed suggestion term), blank dropped, duplicates removed keeping
++      the first spelling's place, and cut to `max_checked_handles/0`. A client
++      reads a handle **absent** from this list as "not looked at", never as
++      "unknown".
++    * `resolved` — the `MapSet` of checked handles that `VutuvWeb.Markdown` /
++      renders as `<a class="mention">`.
++
++  That second half is the whole contract, and it is asked of the renderer
++  rather than re-derived here: a member's handle resolves whatever their state
++  (the profile decides what it shows, the renderer only links to it), a page's
++  only while it is publicly visible, and one handle Markdown takes apart before
++  the mention pass ever sees it resolves **not** — `_` marks emphasis, so
++  `@max_mustermann_` arrives as `@max` followed by an emphasised `mustermann`
++  and is never linked. This is deliberately narrower than the save-time
++  existence check (`validate_mentions_exist/2`), which still accepts a handle
++  held by any account, public or not: the point here is what the reader will be
++  able to click, not what the body is allowed to say.
++  """
++  def check_handles(handles) when is_list(handles) do
++    checked =
++      handles
++      |> Enum.map(&normalize/1)
++      |> Enum.reject(&(&1 == ""))
++      |> Enum.uniq()
++      |> Enum.take(@max_checked_handles)
++
++    {checked, resolved_handles(checked)}
++  end
++
++  def check_handles(_handles), do: {[], MapSet.new()}
++
++  # The renderer links a handle it resolves and no other, so "would it link" is
++  # the same question as "does it resolve" — but only for handles that are held
++  # at all, which is what the two batched lookups answer. Asking Earmark about a
++  # handle nobody holds would cost a full parse to learn what an index already
++  # knows, so the renderer is only asked about the ones that could resolve, and
++  # it is asked rather than modelled: its emphasis rules are Earmark's, and a
++  # re-derivation of them here is one Earmark upgrade away from promising a link
++  # the page will not draw.
++  defp resolved_handles(checked) do
++    targets = mention_targets(checked)
++
++    checked
++    |> Enum.filter(&Map.has_key?(targets, &1) and renderer_links?(&1))
++    |> MapSet.new()
++  end
++
++  # The renderer's own resolution, read from its own two batched queries:
++  # members win over pages in the merge (one namespace, but a person's profile
++  # is the destination not to get wrong), and a page only appears at all while
++  # it is publicly visible.
++  defp mention_targets(checked) do
++    checked
++    |> Organizations.get_organizations_by_usernames()
++    |> Map.merge(Accounts.get_users_by_usernames(checked))
++  end
++
++  defp renderer_links?(handle) do
++    handle
++    |> rendered_mention()
++    |> String.contains?(~s|class="mention">@#{handle}</a>|)
++  end
++
++  # The anchor text is the handle **as typed**, and the handle arrives here
++  # normalized (lowercased), so the exact anchor is what to look for: a shorter
++  # handle linked out of a longer one (`@max` inside `@max_mustermann_`) does
++  # not match it.
++  defp rendered_mention(handle) do
++    "@#{handle}"
++    |> Markdown.render()
++    |> Phoenix.HTML.safe_to_string()
++  end
++
+   ## Display form ----------------------------------------------------------
+ 
+   @doc """
+diff --git a/lib/vutuv_web/components/ui.ex b/lib/vutuv_web/components/ui.ex
+index 8e745fa..2366bec 100644
+--- a/lib/vutuv_web/components/ui.ex
++++ b/lib/vutuv_web/components/ui.ex
+@@ -2152,7 +2152,15 @@ defmodule VutuvWeb.UI do
+ 
+   # A page's monogram is deliberately ONE letter — the shipped look of every
+   # organization tile — where a member's `name_initials/1` takes two.
+-  defp organization_initial(name) do
++  @doc """
++  The one letter an avatar tile shows for a page with no logo: the first letter
++  of its name, uppercased ("Acme GmbH" gives "A"). The page twin of
++  `name_initials/1`, and deliberately one letter where a member takes two —
++  the shipped look of every organization tile. Public so the `@`-picker's JSON
++  (`VutuvWeb.MentionController`) offers the same letters the page will draw for
++  a reader with no picture.
++  """
++  def organization_initial(name) do
+     name
+     |> String.trim()
+     |> String.first()
+diff --git a/lib/vutuv_web/controllers/mention_controller.ex b/lib/vutuv_web/controllers/mention_controller.ex
+new file mode 100644
+index 0000000..b8468d1
+--- /dev/null
++++ b/lib/vutuv_web/controllers/mention_controller.ex
+@@ -0,0 +1,101 @@
++defmodule VutuvWeb.MentionController do
++  @moduledoc """
++  The two JSON answers the editor's `@`-picker asks for, both about the member
++  who is writing:
++
++    * `GET /system/mentions/suggest?q=<term>` — `Vutuv.Mentions.suggest/3`:
++      the accounts to offer for a half-typed handle, best match first;
++    * `GET /system/mentions/check?handles=a,b` — `Vutuv.Mentions.check_handles/1`:
++      which of the handles already in the draft the Markdown renderer will turn
++      into links, so the editor never promises one that does not appear.
++
++  Both sit under `/system/` like every other new site page (profiles own the
++  root paths) and ride the `:settings_pipe`, so a visitor who is not signed in
++  gets the usual redirect to the home page and no JSON at all: a picker has
++  nothing to offer somebody with no draft, and whose a suggestion list is
++  depends on the viewer.
++
++  Neither one ever answers an error for a strange query. A short, empty or
++  missing `q` is an empty answer, `handles` with more names than
++  `Vutuv.Mentions.max_checked_handles/0` is cut and reported as cut, and the
++  editor keeps working on a keystroke that found nobody — this runs on every
++  character typed, so refusing to answer is worse than answering with nothing.
++  """
++
++  use VutuvWeb, :controller
++
++  alias Vutuv.Accounts.User
++  alias Vutuv.Avatar
++  alias Vutuv.Identity
++  alias Vutuv.Mentions
++  alias Vutuv.Organizations.Organization
++  alias Vutuv.Organizations.OrganizationImage
++  alias VutuvWeb.UI
++
++  @doc "GET /system/mentions/suggest?q="
++  def suggest(conn, params) do
++    results =
++      conn.assigns.user
++      |> Mentions.suggest(params["q"])
++      |> Enum.map(&result/1)
++
++    json(conn, %{results: results})
++  end
++
++  @doc "GET /system/mentions/check?handles=a,b"
++  def check(conn, params) do
++    {checked, resolved} = Mentions.check_handles(handle_list(params["handles"]))
++
++    json(conn, %{
++      checked: checked,
++      # In the order they were checked rather than in the (arbitrary) order a
++      # `MapSet` happens to iterate, so two identical requests answer alike and
++      # a client can diff them.
++      known: Enum.filter(checked, &MapSet.member?(resolved, &1))
++    })
++  end
++
++  # `handles[]` in a query string arrives as a list, and a nested
++  # `handles[a]=1` as a map — neither is a crash, and neither is a handle.
++  defp handle_list(value) when is_binary(value), do: String.split(value, ",")
++  defp handle_list(value) when is_list(value), do: value
++  defp handle_list(_value), do: []
++
++  # Exactly the five keys the picker renders. A member's name is the whole
++  # display name, honorifics and all (`Vutuv.Identity.display_name/1`, the one
++  # definition the profile uses too) while the *ranking* name left them out —
++  # the chip shows who somebody is, the order only finds them.
++  defp result(%User{} = user) do
++    %{
++      kind: "user",
++      handle: user.username,
++      name: Identity.display_name(user),
++      avatar: member_avatar(user),
++      initials: UI.name_initials(user)
++    }
++  end
++
++  defp result(%Organization{} = organization) do
++    %{
++      kind: "organization",
++      handle: organization.username,
++      name: organization.name,
++      avatar: OrganizationImage.token_url(organization.logo, "thumb"),
++      initials: UI.organization_initial(organization.name)
++    }
++  end
++
++  # The member's own thumbnail, or null. Not the placeholder: `display_url/2`
++  # answers the built-in `data:` SVG for a member with no picture, and pasting
++  # that into the picker would draw a grey silhouette where the initials belong
++  # — which is why the row carries `initials` beside it. An avatar still held
++  # for moderation review is not a picture to show either, and `url/2` already
++  # answers nil for it.
++  defp member_avatar(user) do
++    case Avatar.user_url(user, :thumb) do
++      nil -> nil
++      "data:" <> _url -> nil
++      url -> url
++    end
++  end
++end
+diff --git a/lib/vutuv_web/router.ex b/lib/vutuv_web/router.ex
+index 7145a8a..fb0dbff 100644
+--- a/lib/vutuv_web/router.ex
++++ b/lib/vutuv_web/router.ex
+@@ -1522,6 +1522,13 @@ defmodule VutuvWeb.Router do
+ 
+     get("/welcome", WelcomeController, :show)
+     post("/welcome", WelcomeController, :create)
++
++    # The editor's `@`-picker (issue: mention suggestions). JSON, GET-only, and
++    # here rather than under `/settings` because it is not a setting: the
++    # composer on any page calls it while somebody types. `system` is already a
++    # reserved slug, so neither path burns a handle a member could claim.
++    get("/mentions/suggest", MentionController, :suggest)
++    get("/mentions/check", MentionController, :check)
+   end
+ 
+   # The member's own editing world, user-agnostic: every /settings/* page
+diff --git a/test/vutuv/mention_check_test.exs b/test/vutuv/mention_check_test.exs
+new file mode 100644
+index 0000000..7d3f0ec
+--- /dev/null
++++ b/test/vutuv/mention_check_test.exs
+@@ -0,0 +1,239 @@
++defmodule Vutuv.MentionCheckTest do
++  @moduledoc """
++  `Vutuv.Mentions.check_handles/1` — what the editor is told about the handles
++  already sitting in a draft.
++
++  The contract is a promise about *another* piece of code: a handle resolves
++  exactly when `VutuvWeb.Markdown.render/1` turns it into
++  `<a … class="mention">`. So the interesting tests here are the ones that ask
++  the renderer and compare, in both directions — a check that promises a link
++  the page will not draw makes the editor lie, and one that withholds a link the
++  page does draw makes it hide something true. The case that splits the two
++  answers is a handle Markdown takes apart on the way: `_` marks emphasis, so
++  `@max_mustermann_` reaches the mention pass as `@max` plus an emphasised
++  `mustermann` and is never linked.
++
++  Deliberately *not* the same question as the save-time existence check: a post
++  may still mention a page nobody may visit. That handle is simply not resolved,
++  because the reader could not follow it.
++  """
++  use Vutuv.DataCase, async: true
++
++  import Vutuv.Factory
++
++  alias Vutuv.Mentions
++
++  defp unique(word) do
++    word <> Integer.to_string(System.unique_integer([:positive]))
++  end
++
++  defp member(word, opts \\ []) do
++    insert(:user, Map.merge(%{username: unique(word), first_name: "Ada"}, Map.new(opts)))
++  end
++
++  defp page(word, opts \\ []) do
++    insert(:organization, Map.merge(%{username: unique(word), name: "Acme"}, Map.new(opts)))
++  end
++
++  # A member whose handle is typed out exactly, because the interesting handles
++  # here are ones whose shape Markdown reacts to — and a unique suffix hung on
++  # the end of one would move the very character that matters.
++  defp member_holding(handle, opts \\ []) do
++    insert(:user, Map.merge(%{username: handle, first_name: "Ada"}, Map.new(opts)))
++  end
++
++  # `@max_zz9313_` renders as "@max" + <em>zz9313</em>: the trailing `_` pairs
++  # with the first one, so the renderer never sees the handle whole. Digits in
++  # the middle keep it unique without disturbing that.
++  defp emphasis_handle, do: "max_zz#{System.unique_integer([:positive])}_"
++
++  # The other half of the contract, asked of the renderer itself rather than of
++  # anything in this file's subject module.
++  defp linked?(handle) do
++    "@#{handle}"
++    |> VutuvWeb.Markdown.render()
++    |> Phoenix.HTML.safe_to_string()
++    |> String.contains?(~s|class="mention">@#{handle}</a>|)
++  end
++
++  describe "the checked list" do
++    test "normalizes, drops blanks, removes duplicates, keeps the first place" do
++      assert {["ada", "bob"], _} = Mentions.check_handles(["@Ada", "ada", "  ", "BOB"])
++    end
++
++    test "keeps the order of first appearance" do
++      assert {checked, _} = Mentions.check_handles(["zed", "ada", "zed", "max", "ada"])
++      assert checked == ["zed", "ada", "max"]
++    end
++
++    test "checks at most fifty distinct handles, and says so in `checked`" do
++      handles = for n <- 1..60, do: "handle#{n}"
++
++      assert {checked, _resolved} = Mentions.check_handles(handles)
++      assert length(checked) == Mentions.max_checked_handles()
++      assert checked == Enum.take(handles, 50)
++    end
++
++    test "a handle past the cap is not checked at all, even when it exists" do
++      late = member("latehandle")
++
++      handles = for(n <- 1..50, do: "front#{n}") ++ [late.username]
++      assert {checked, resolved} = Mentions.check_handles(handles)
++      refute late.username in checked
++      refute MapSet.member?(resolved, late.username)
++    end
++
++    test "nothing in, nothing out" do
++      assert Mentions.check_handles([]) == {[], MapSet.new()}
++      assert Mentions.check_handles(["", " ", "@", "   @  "]) == {[], MapSet.new()}
++      assert Mentions.check_handles(nil) == {[], MapSet.new()}
++      assert Mentions.check_handles(%{}) == {[], MapSet.new()}
++    end
++  end
++
++  describe "what resolves" do
++    test "a member's handle, whatever their state" do
++      active = member("ada")
++      unconfirmed = insert(:user, username: unique("bob"), first_name: "Bob")
++      frozen = member("frozen", frozen_at: NaiveDateTime.utc_now())
++      legacy_nil = insert(:user, username: unique("legacy"), first_name: "Legacy")
++      Repo.update!(Ecto.Changeset.change(legacy_nil, email_confirmed?: nil))
++
++      {checked, resolved} =
++        Mentions.check_handles([
++          "@" <> String.upcase(active.username),
++          unconfirmed.username,
++          frozen.username,
++          legacy_nil.username
++        ])
++
++      assert checked == [
++               active.username,
++               unconfirmed.username,
++               frozen.username,
++               legacy_nil.username
++             ]
++
++      assert MapSet.member?(resolved, active.username)
++      assert MapSet.member?(resolved, unconfirmed.username)
++      assert MapSet.member?(resolved, frozen.username)
++      assert MapSet.member?(resolved, legacy_nil.username)
++    end
++
++    test "a page's root handle only while the page is publicly visible" do
++      public = page("acme")
++      pending = page("hidden", status: "pending")
++      frozen = page("frozenpage", status: "frozen")
++      archived = page("archivedpage", status: "archived")
++      mod_frozen = page("modfrozen", frozen_at: NaiveDateTime.utc_now())
++
++      {_checked, resolved} =
++        Mentions.check_handles([
++          public.username,
++          pending.username,
++          frozen.username,
++          archived.username,
++          mod_frozen.username
++        ])
++
++      assert MapSet.member?(resolved, public.username)
++      refute MapSet.member?(resolved, pending.username)
++      refute MapSet.member?(resolved, frozen.username)
++      refute MapSet.member?(resolved, archived.username)
++      refute MapSet.member?(resolved, mod_frozen.username)
++    end
++
++    test "a handle nobody holds" do
++      {_checked, resolved} = Mentions.check_handles(["ghost", "ghost_two"])
++      assert resolved == MapSet.new()
++    end
++
++    test "the example: one member, one unconfirmed member, one page, one hidden page, one ghost" do
++      ada = member("ada")
++      bob = insert(:user, username: unique("bob"), first_name: "Bob")
++      acme = page("acme")
++      hidden = page("hidden", status: "pending")
++
++      assert {checked, resolved} =
++               Mentions.check_handles([
++                 "@" <> String.upcase(ada.username),
++                 bob.username,
++                 acme.username,
++                 hidden.username,
++                 "ghost"
++               ])
++
++      assert checked == [
++               ada.username,
++               bob.username,
++               acme.username,
++               hidden.username,
++               "ghost"
++             ]
++
++      assert resolved == MapSet.new([ada.username, bob.username, acme.username])
++    end
++
++    test "a handle Markdown takes apart before the mention pass sees it" do
++      broken = emphasis_handle()
++      member_holding(broken)
++
++      assert {checked, resolved} = Mentions.check_handles([broken])
++      assert checked == [broken]
++      refute MapSet.member?(resolved, broken)
++      refute linked?(broken)
++    end
++
++    test "an underscore that leaves the handle whole still resolves" do
++      whole = member_holding("max_zz#{System.unique_integer([:positive])}")
++      inner = member_holding("a_b_c#{System.unique_integer([:positive])}")
++      leading = member_holding("_lead#{System.unique_integer([:positive])}")
++
++      {_checked, resolved} =
++        Mentions.check_handles([whole.username, inner.username, leading.username])
++
++      assert MapSet.member?(resolved, whole.username)
++      assert MapSet.member?(resolved, inner.username)
++      assert MapSet.member?(resolved, leading.username)
++    end
++
++    test "no viewer is involved: neither a follow nor a block changes the answer" do
++      target = member("sameforall")
++      viewer = member("viewer")
++      insert(:follow, follower: viewer, followee: target)
++      Repo.insert!(%Vutuv.Social.Block{blocker_id: viewer.id, blocked_id: target.id})
++
++      assert {checked, resolved} = Mentions.check_handles([target.username])
++      assert checked == [target.username]
++      assert MapSet.member?(resolved, target.username)
++    end
++  end
++
++  describe "agreement with the renderer" do
++    test "every handle resolves exactly when the renderer links it" do
++      members = [
++        member("plain"),
++        member("with_underscore"),
++        member_holding(emphasis_handle()),
++        member_holding("x__y#{System.unique_integer([:positive])}_"),
++        member_holding("_#{System.unique_integer([:positive])}_"),
++        member_holding("pairs_of_zz#{System.unique_integer([:positive])}_")
++      ]
++
++      pages = [page("publicpage"), page("pendingpage", status: "pending")]
++
++      handles =
++        Enum.map(members, & &1.username) ++
++          Enum.map(pages, & &1.username) ++
++          ["nobody", "nobody_else", "UPPERCASE", "dotted.handle", "spa ce", "with\\slash"]
++
++      {checked, resolved} = Mentions.check_handles(handles)
++
++      for handle <- checked do
++        assert MapSet.member?(resolved, handle) == linked?(handle),
++               "#{inspect(handle)}: check says #{MapSet.member?(resolved, handle)}, " <>
++                 "the renderer says #{linked?(handle)}"
++      end
++    end
++  end
++end
+diff --git a/test/vutuv/mention_suggest_test.exs b/test/vutuv/mention_suggest_test.exs
+new file mode 100644
+index 0000000..0892b71
+--- /dev/null
++++ b/test/vutuv/mention_suggest_test.exs
+@@ -0,0 +1,421 @@
++defmodule Vutuv.MentionSuggestTest do
++  @moduledoc """
++  `Vutuv.Mentions.suggest/3`, the server half of the editor's `@`-picker.
++
++  Three things are worth guarding, and each one is a promise the picker makes
++  to the person typing:
++
++    * **the term** — typed handles are normalized the way the whole site
++      normalizes them, two characters is where an answer starts, and what was
++      typed is matched *literally* (`%`, `_` and `\\` are not wildcards);
++    * **who is never offered** — the viewer, either direction of a block, a
++      member nobody can see (unconfirmed, frozen, deactivated, unreachable,
++      serving a suspension) and a page that is not publicly reachable at its
++      own `@handle`. An excluded account must not use up a place either, so the
++      exclusions run before the limit, not after it;
++    * **the order** — follows first, then handle-prefix before name-only, then
++      name, then handle, all four compared by Unicode code point rather than by
++      the database's linguistic collation (which drops the space in "ada zed"
++      and folds the `é` in "émile" and would rank both the other way).
++  """
++  use Vutuv.DataCase, async: true
++
++  import Vutuv.Factory
++
++  alias Vutuv.Mentions
++
++  # Handles have to survive the mention grammar (`[A-Za-z0-9_]`), so every
++  # fixture handle is a word plus a unique integer — never a dash or a dot.
++  defp unique(word) do
++    word <> Integer.to_string(System.unique_integer([:positive]))
++  end
++
++  @doc false
++  # A listed, offerable member. The factory leaves `email_confirmed?` at the
++  # schema's `false`, which is exactly the state a suggestion must never show,
++  # so every fixture here asks for the confirmed one explicitly.
++  defp member(word, name, opts \\ []) do
++    {first, last} =
++      case String.split(name, " ", parts: 2) do
++        [first, last] -> {first, last}
++        [first] -> {first, nil}
++      end
++
++    base = %{
++      username: unique(word),
++      first_name: first,
++      email_confirmed?: true
++    }
++
++    attrs = if last, do: Map.put(base, :last_name, last), else: base
++
++    insert(:user, Map.merge(attrs, Map.new(opts)))
++  end
++
++  # A publicly visible page with a root handle.
++  defp page(word, name, opts \\ []) do
++    insert(:organization, Map.merge(%{username: unique(word), name: name}, Map.new(opts)))
++  end
++
++  defp viewer(word \\ "viewer"), do: member(word, "Vi Viewer")
++
++  defp handles(accounts), do: Enum.map(accounts, & &1.username)
++
++  describe "the term" do
++    test "two characters is where an answer starts" do
++      viewer = viewer()
++
++      assert Mentions.suggest(viewer, "") == []
++      assert Mentions.suggest(viewer, "   ") == []
++      assert Mentions.suggest(viewer, "a") == []
++      assert Mentions.suggest(viewer, "@a") == []
++      assert Mentions.suggest(viewer, nil) == []
++      assert Mentions.suggest(viewer, 42) == []
++    end
++
++    test "a two character term is answered" do
++      viewer = viewer()
++      target = member("ad", "Ada Two")
++
++      assert handles(Mentions.suggest(viewer, "ad")) == [target.username]
++    end
++
++    test "whitespace, a leading @ and case are all the same term" do
++      viewer = viewer()
++      target = member("ada", "Ada Lovelace")
++
++      for term <- ["ada", "@ada", "  ada  ", "ADA", "@Ada", " @ADA "] do
++        assert handles(Mentions.suggest(viewer, term)) == [target.username],
++               "term #{inspect(term)}"
++      end
++    end
++
++    test "the term is matched literally: %, _ and \\ are not wildcards" do
++      viewer = viewer()
++      underscore = member("ada_x", "Underscore One")
++      adaline = member("adaline", "Adaline Two")
++      percent = member("percent", "Percent Person")
++
++      # `ada_` would match `adaline` if `_` stayed the single-character wildcard
++      # it is to LIKE.
++      assert handles(Mentions.suggest(viewer, "ada_")) == [underscore.username]
++      refute adaline.username in handles(Mentions.suggest(viewer, "ada_"))
++
++      # `%` would match anything at all.
++      assert Mentions.suggest(viewer, "%a") == []
++      assert Mentions.suggest(viewer, "perc%") == []
++
++      # `\` is LIKE's escape character, so a lone one must not eat a character
++      # either: `ada\` matches no handle here.
++      assert Mentions.suggest(viewer, "ada\\") == []
++    end
++  end
++
++  describe "who matches" do
++    test "a member by handle prefix, first name, last name or joined name" do
++      viewer = viewer()
++      by_handle = member("lovel", "Handle Person")
++      by_first = member("someone", "Lovelace Ada")
++      by_last = member("other", "Ada Lovelace")
++      by_both = member("third", "Ada Lovelace")
++
++      result = handles(Mentions.suggest(viewer, "lovel"))
++      assert by_handle.username in result
++      assert by_first.username in result
++      assert by_last.username in result
++      assert by_both.username in result
++    end
++
++    test "a name spanning the two columns is found" do
++      viewer = viewer()
++      ada = member("hiddename", "Ada Lovelace")
++
++      assert handles(Mentions.suggest(viewer, "a lov")) == [ada.username]
++      assert handles(Mentions.suggest(viewer, "da lo")) == [ada.username]
++    end
++
++    test "a handle that merely contains the term is not a match" do
++      viewer = viewer()
++      member("xadax", "Nobody Here")
++
++      assert Mentions.suggest(viewer, "ada") == []
++    end
++
++    test "a page by root handle prefix or by name" do
++      viewer = viewer()
++      by_handle = page("adaclub", "Club Nobody")
++      by_name = page("random", "Hub of Ada")
++
++      result = handles(Mentions.suggest(viewer, "ada"))
++      assert by_handle.username in result
++      assert by_name.username in result
++    end
++
++    test "a page without a root handle is never offered, name or no name" do
++      viewer = viewer()
++      insert(:organization, name: "Ada Nowhere", username: nil)
++
++      assert Mentions.suggest(viewer, "ada") == []
++    end
++  end
++
++  describe "who is never offered" do
++    test "the viewer themself" do
++      viewer = member("myself", "Vi Viewer")
++
++      assert Mentions.suggest(viewer, "myself") == []
++    end
++
++    test "a member the viewer blocked, and one who blocked the viewer" do
++      viewer = viewer()
++      blocked = member("blocke", "Blocked Person")
++      blocker = member("blockr", "Blocker Person")
++
++      block(viewer, blocked)
++      block(blocker, viewer)
++
++      assert Mentions.suggest(viewer, "block") == []
++    end
++
++    test "an unconfirmed member, but not a legacy member whose flag is empty" do
++      viewer = viewer()
++      unconfirmed = insert(:user, username: unique("noconf"), first_name: "Ada")
++      legacy = insert(:user, username: unique("adalegacy"), first_name: "Ada")
++      Repo.update!(Ecto.Changeset.change(legacy, email_confirmed?: nil))
++
++      assert handles(Mentions.suggest(viewer, "ada")) == [legacy.username]
++      refute unconfirmed.username in handles(Mentions.suggest(viewer, "noconf"))
++    end
++
++    test "a member hidden by moderation, and a suspension that has run out again" do
++      viewer = viewer()
++      frozen = member("adafrozen", "Frozen One", frozen_at: NaiveDateTime.utc_now())
++      gone = member("adadead", "Gone One", deactivated_at: NaiveDateTime.utc_now())
++      bounced = member("adaunreach", "Bounced One", unreachable_at: NaiveDateTime.utc_now())
++      suspended = member("adasusp", "Suspended One", suspended_until: hours_from_now(1))
++      expired = member("adaexp", "Expired One", suspended_until: hours_from_now(-1))
++
++      result = handles(Mentions.suggest(viewer, "ada"))
++
++      refute frozen.username in result
++      refute gone.username in result
++      refute bounced.username in result
++      refute suspended.username in result
++      assert expired.username in result
++    end
++
++    test "a page that is not publicly visible" do
++      viewer = viewer()
++      pending = page("adapending", "Ada Pending", status: "pending")
++      frozen = page("adafrozenpage", "Ada Frozen", status: "frozen")
++      archived = page("adaarchived", "Ada Archived", status: "archived")
++      mod_frozen = page("adamodfrozen", "Mod Frozen Ada", frozen_at: NaiveDateTime.utc_now())
++
++      result = handles(Mentions.suggest(viewer, "ada"))
++
++      refute pending.username in result
++      refute frozen.username in result
++      refute archived.username in result
++      refute mod_frozen.username in result
++    end
++
++    test "a block never hides a page, because blocks exist only between members" do
++      viewer = viewer()
++      acme = page("acme", "Acme Page")
++
++      assert acme.username in handles(Mentions.suggest(viewer, "acme"))
++    end
++
++    test "an excluded account never uses up a place" do
++      viewer = viewer()
++      visible = member("adabright", "Bright Ada")
++
++      for n <- 1..30 do
++        hidden =
++          insert(:user,
++            username: "adablock#{n}",
++            first_name: "Ada",
++            last_name: "Blocked #{n}",
++            email_confirmed?: true
++          )
++
++        block(viewer, hidden)
++      end
++
++      assert handles(Mentions.suggest(viewer, "ada")) == [visible.username]
++      assert handles(Mentions.suggest(viewer, "ada", 8)) == [visible.username]
++    end
++  end
++
++  describe "the order" do
++    test "the ticket's example, in order" do
++      viewer = viewer()
++      club = page("adaclub", "Ada Club")
++      friend = member("kfriend", "Ada Friend")
++      insert(:follow, follower: viewer, followee_organization: club, muted: true)
++      insert(:follow, follower: viewer, followee: friend)
++
++      adams = member("adams", "Bea Adams")
++      lab = page("adalab", "Ada Lab")
++      lovelace = member("lovelace", "Ada Lovelace")
++      hub = page("techhub", "Hub of Ada")
++
++      assert handles(Mentions.suggest(viewer, "ada")) ==
++               [
++                 club.username,
++                 friend.username,
++                 lab.username,
++                 adams.username,
++                 lovelace.username,
++                 hub.username
++               ]
++    end
++
++    test "a name-only followee outranks fifty handle-prefix strangers" do
++      viewer = viewer()
++      friend = member("kfriend", "Ada Friend")
++      insert(:follow, follower: viewer, followee: friend)
++
++      strangers =
++        for n <- 1..50, do: member("adastranger#{n}", "Stranger #{n}")
++
++      assert [first | rest] = handles(Mentions.suggest(viewer, "ada"))
++      assert first == friend.username
++      # The rest are the handle-prefix strangers, seven because that is what is
++      # left of the default limit once the followee took one place.
++      assert length(rest) == Mentions.default_suggest_limit() - 1
++      handles = Enum.map(strangers, & &1.username)
++      assert Enum.all?(rest, &(&1 in handles))
++    end
++
++    test "names compare by code point, spaces included" do
++      viewer = viewer()
++      spaced = member("zedq", "Ada Zed")
++
++      # Exactly as many other matches as the picker shows, and every one of
++      # them ahead of "ada zed" for a *linguistic* collation — which drops the
++      # space and reads "adazed" after "adambee" — while all of them sit behind
++      # it by code point, where a space (U+0020) precedes every letter. The
++      # handles carry a "q" so they stay name-only matches: a rule-2 arm must
++      # not be what orders this list. Cut at the limit, the linguistic order
++      # therefore drops the spaced name out of the answer altogether, which is
++      # what makes this assert the database's ORDER BY and not only the merge
++      # that would have fixed the order of a short list anyway.
++      for n <- 1..Mentions.default_suggest_limit(), do: member("qadam#{n}", "Adam Bee#{n}")
++
++      result = handles(Mentions.suggest(viewer, "ada"))
++      assert spaced.username in result
++      assert List.first(result) == spaced.username
++      assert length(result) == Mentions.default_suggest_limit()
++    end
++
++    test "an accented name sorts after the plain letters" do
++      viewer = viewer()
++      zoe = member("zzz", "Zoe Person")
++      emile = member("yyy", "Émile Person")
++
++      # Neither handle contains the term, so the name decides — by code point:
++      # `z` is U+007A, `é` is U+00E9. A linguistic collation folds the `é` to
++      # an `e` and would answer the other way round.
++      assert handles(Mentions.suggest(viewer, "person")) == [zoe.username, emile.username]
++    end
++
++    test "handles break a tie between equal names, _ before a" do
++      viewer = viewer()
++      underscore = member("max_b", "Ada Name")
++      plain = member("maxa", "Ada Name")
++
++      assert handles(Mentions.suggest(viewer, "max")) == [underscore.username, plain.username]
++    end
++
++    test "honorifics stay out of the ranking name but not out of the row" do
++      viewer = viewer()
++      professor = member("zzada", "Ada Lovelace", honorific_prefix: "Prof. Dr.")
++
++      # Ranked as "ada lovelace", so a stranger's "ada aaron" comes first.
++      first = member("aaada", "Ada Aaron")
++
++      assert handles(Mentions.suggest(viewer, "ada")) == [first.username, professor.username]
++    end
++
++    test "a muted follow still counts as following" do
++      viewer = viewer()
++      followed = member("adafollow", "Zelda Followed")
++      insert(:follow, follower: viewer, followee: followed, muted: true)
++      stranger = member("adaother", "Aardvark Other")
++
++      # By name alone the stranger would come first ("aardvark other"); the
++      # follow is what puts the muted account on top instead.
++      assert handles(Mentions.suggest(viewer, "ada")) == [
++               followed.username,
++               stranger.username
++             ]
++    end
++
++    test "a member with no name at all ranks by handle" do
++      viewer = viewer()
++      nameless = insert(:user, username: unique("adaNameless"), email_confirmed?: true)
++      named = member("adaNamed", "Aaa Name")
++
++      assert handles(Mentions.suggest(viewer, "ada")) == [named.username, nameless.username]
++    end
++  end
++
++  describe "the limit" do
++    test "a smaller limit is the top of a larger one" do
++      viewer = viewer()
++
++      for n <- 1..12, do: member("adasearch#{n}", "Search Ada #{n}")
++
++      full = Mentions.suggest(viewer, "ada")
++      assert length(full) == Mentions.default_suggest_limit()
++
++      for limit <- 1..Mentions.default_suggest_limit() do
++        assert Mentions.suggest(viewer, "ada", limit) == Enum.take(full, limit)
++      end
++    end
++
++    test "a limit above the match count returns every match" do
++      viewer = viewer()
++      one = member("adasolo", "Solo Ada")
++
++      assert handles(Mentions.suggest(viewer, "adasolo", 50)) == [one.username]
++    end
++
++    test "a nonsense limit falls back to the default" do
++      viewer = viewer()
++      member("adafall", "Fall Ada")
++
++      assert length(Mentions.suggest(viewer, "ada", 0)) == 1
++      assert length(Mentions.suggest(viewer, "ada", "8")) == 1
++    end
++  end
++
++  describe "the returned rows" do
++    test "are the account structs themselves, with the handle loaded" do
++      viewer = viewer()
++      target = member("adacase", "Ada Case")
++      page = page("adapagecase", "Ada Page")
++
++      [first, second] = Mentions.suggest(viewer, "ada")
++
++      assert %Vutuv.Accounts.User{} = first
++      assert %Vutuv.Organizations.Organization{} = second
++      assert first.username == target.username
++      assert second.username == page.username
++      # The chip needs the display name and the picture without a second query.
++      assert first.first_name == "Ada"
++      assert first.honorific_prefix == nil
++      assert second.name == "Ada Page"
++    end
++  end
++
++  defp block(%Vutuv.Accounts.User{} = blocker, %Vutuv.Accounts.User{} = blocked) do
++    Repo.insert!(%Vutuv.Social.Block{blocker_id: blocker.id, blocked_id: blocked.id})
++  end
++
++  defp hours_from_now(hours) do
++    NaiveDateTime.add(NaiveDateTime.utc_now(), hours * 3_600, :second)
++    |> NaiveDateTime.truncate(:second)
++  end
++end
+diff --git a/test/vutuv_web/mention_endpoint_test.exs b/test/vutuv_web/mention_endpoint_test.exs
+new file mode 100644
+index 0000000..6790c43
+--- /dev/null
++++ b/test/vutuv_web/mention_endpoint_test.exs
+@@ -0,0 +1,224 @@
++defmodule VutuvWeb.MentionEndpointTest do
++  @moduledoc """
++  The `@`-picker's two JSON endpoints under `/system/mentions/`.
++
++  (The paths are written as plain strings, not `~p`: the point of this file is
++  the wire contract, and a verified route would not even compile against a
++  source that does not have them yet.)
++
++  What is worth pinning down here is the shape the editor renders straight off
++  the response — exactly five keys per row, `null` (not the site's placeholder
++  `data:` URI) wherever there is no picture to show, the two keys and nothing
++  else on the check answer — plus the two things a JSON endpoint gets wrong
++  most often: an empty query turning into an error, and an anonymous request
++  being answered with data instead of with a redirect.
++  """
++  use VutuvWeb.ConnCase, async: true
++
++  import Vutuv.Factory
++
++  alias Vutuv.Accounts.User
++
++  defp unique(word) do
++    word <> Integer.to_string(System.unique_integer([:positive]))
++  end
++
++  defp member(word, attrs \\ %{}) do
++    insert(
++      :user,
++      Map.merge(
++        %{
++          username: unique(word),
++          first_name: "Ada",
++          last_name: "Lovelace",
++          email_confirmed?: true
++        },
++        attrs
++      )
++    )
++  end
++
++  defp page(word, attrs \\ %{}) do
++    insert(
++      :organization,
++      Map.merge(%{username: unique(word), name: "Acme GmbH", status: "active"}, attrs)
++    )
++  end
++
++  defp json(conn), do: Jason.decode!(conn.resp_body)
++
++  describe "GET /system/mentions/suggest" do
++    test "a signed-in member gets ranked results", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      target = member("adaseed")
++
++      conn = get(conn, "/system/mentions/suggest?q=ada")
++
++      assert conn.status == 200
++      assert [row] = json(conn)["results"]
++      assert row["handle"] == target.username
++    end
++
++    test "a member row carries exactly kind, handle, name, avatar and initials", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++
++      target =
++        member("adarow", %{honorific_prefix: "Dr.", first_name: "Ada", last_name: "Lovelace"})
++
++      assert [row] = get(conn, "/system/mentions/suggest?q=ada") |> json() |> Map.get("results")
++
++      assert Map.keys(row) |> Enum.sort() ==
++               ~w(avatar handle initials kind name)
++
++      assert row["kind"] == "user"
++      assert row["handle"] == target.username
++      assert row["name"] == "Dr. Ada Lovelace"
++      assert row["initials"] == "AL"
++      assert row["avatar"] == nil
++    end
++
++    test "a member's avatar is the thumbnail the site already serves", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      target = member("avada", %{avatar: "ada-picture.png", avatar_fingerprint: "abc123"})
++
++      assert [row] = get(conn, "/system/mentions/suggest?q=avada") |> json() |> Map.get("results")
++
++      assert row["avatar"] == "/avatars/#{target.id}/#{target.username}-thumb-abc123.avif"
++    end
++
++    test "an avatar held for moderation review is not a picture", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      member("limboada", %{avatar: "ada.png", avatar_moderation: "pending"})
++
++      assert [row] =
++               get(conn, "/system/mentions/suggest?q=limboada") |> json() |> Map.get("results")
++
++      assert row["avatar"] == nil
++    end
++
++    test "an organization row carries its logo URL and one initial", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      acme = page("acme", %{logo: "logo-token-123"})
++
++      assert [row] = get(conn, "/system/mentions/suggest?q=acme") |> json() |> Map.get("results")
++
++      assert Map.keys(row) |> Enum.sort() == ~w(avatar handle initials kind name)
++      assert row["kind"] == "organization"
++      assert row["handle"] == acme.username
++      assert row["name"] == "Acme GmbH"
++      assert row["avatar"] == "/organization_images/logo-token-123/thumb.avif"
++      assert row["initials"] == "A"
++    end
++
++    test "a page with no logo answers a null avatar", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      page("nolologo")
++
++      assert [row] =
++               get(conn, "/system/mentions/suggest?q=nolologo") |> json() |> Map.get("results")
++
++      assert row["avatar"] == nil
++      assert row["initials"] == "A"
++    end
++
++    test "the viewer is never among the results", %{conn: conn} do
++      {conn, viewer} = create_and_login_user(conn)
++      viewer = rename!(viewer, unique("adaecho"))
++
++      conn = get(conn, "/system/mentions/suggest?q=ada")
++
++      refute viewer.username in Enum.map(json(conn)["results"], & &1["handle"])
++    end
++
++    test "an empty, short or missing query is an empty answer, not an error", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++
++      for query <- ["", "a", "   ", "@a", "%"] do
++        conn = get(conn, "/system/mentions/suggest?q=#{query}")
++        assert conn.status == 200, "query #{inspect(query)}"
++        assert json(conn) == %{"results" => []}
++      end
++
++      conn = get(conn, "/system/mentions/suggest")
++      assert conn.status == 200
++      assert json(conn) == %{"results" => []}
++    end
++
++    test "a term that is not a scalar at all still answers 200", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++
++      conn = get(conn, "/system/mentions/suggest?q[]=ada")
++      assert conn.status == 200
++      assert json(conn) == %{"results" => []}
++    end
++
++    test "a visitor who is not signed in is redirected and gets no JSON" do
++      conn = get(build_conn(), "/system/mentions/suggest?q=ada")
++
++      assert conn.status == 302
++      assert redirected_to(conn) == "/"
++      refute conn.resp_body =~ "results"
++      refute Enum.any?(get_resp_header(conn, "content-type"), &(&1 =~ "application/json"))
++    end
++  end
++
++  describe "GET /system/mentions/check" do
++    test "answers which handles become links and which were looked at", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      ada = member("checkada")
++      pending = page("checkpending", %{status: "pending"})
++
++      conn =
++        get(conn, "/system/mentions/check?handles=@#{ada.username},ghost,#{pending.username}")
++
++      assert conn.status == 200
++
++      assert json(conn) == %{
++               "checked" => [ada.username, "ghost", pending.username],
++               "known" => [ada.username]
++             }
++    end
++
++    test "missing handles answers two empty lists", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++
++      for path <- ["/system/mentions/check", "/system/mentions/check?handles="] do
++        conn = get(conn, path)
++        assert conn.status == 200
++        assert json(conn) == %{"checked" => [], "known" => []}
++      end
++    end
++
++    test "exactly two keys, whatever was asked", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++
++      conn = get(conn, "/system/mentions/check?handles=a,b,c")
++      assert json(conn) |> Map.keys() |> Enum.sort() == ["checked", "known"]
++    end
++
++    test "past fifty distinct handles the answer says which were checked", %{conn: conn} do
++      {conn, _viewer} = create_and_login_user(conn)
++      held = member("checkedpast")
++
++      list = Enum.map_join(1..60, ",", &"name#{&1}") <> "," <> held.username
++
++      body = get(conn, "/system/mentions/check?handles=#{list}") |> json()
++
++      assert length(body["checked"]) == 50
++      assert body["known"] == []
++      refute held.username in body["checked"]
++    end
++
++    test "a visitor who is not signed in is redirected and gets no JSON" do
++      conn = get(build_conn(), "/system/mentions/check?handles=ada")
++
++      assert conn.status == 302
++      assert redirected_to(conn) == "/"
++      refute Enum.any?(get_resp_header(conn, "content-type"), &(&1 =~ "application/json"))
++    end
++  end
++
++  defp rename!(%User{} = user, username) do
++    Repo.update!(Ecto.Changeset.change(user, username: username))
++  end
++end

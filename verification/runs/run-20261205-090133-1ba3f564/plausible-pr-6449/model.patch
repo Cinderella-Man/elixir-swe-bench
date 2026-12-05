@@ -1,0 +1,389 @@
+diff --git a/lib/plausible/segments/segments.ex b/lib/plausible/segments/segments.ex
+index de24731..bddb83a 100644
+--- a/lib/plausible/segments/segments.ex
++++ b/lib/plausible/segments/segments.ex
+@@ -17,6 +17,44 @@ defmodule Plausible.Segments do
+ 
+   @max_segments 500
+ 
++  # Biggest value that fits the bigint primary key of the segments table.
++  @max_segment_id 9_223_372_036_854_775_807
++
++  @doc """
++  Resolves a user-provided segment reference into the ID of one of the site's
++  own segments.
++
++  The reference is accepted both as an integer and as a string. `nil` is
++  returned when the reference is empty, malformed, or when it does not point
++  to an existing segment of the given site. Segments are not filtered by type:
++  a segment which was linked before it has been made personal stays valid.
++  """
++  @spec resolve_site_segment_id(pos_integer() | nil, term()) :: pos_integer() | nil
++  def resolve_site_segment_id(site_id, segment_id)
++
++  def resolve_site_segment_id(site_id, segment_id)
++      when is_integer(site_id) and is_integer(segment_id) and
++             segment_id > 0 and segment_id <= @max_segment_id do
++    Repo.one(
++      from(segment in Segment,
++        where: segment.id == ^segment_id,
++        where: segment.site_id == ^site_id,
++        select: segment.id,
++        limit: 1
++      )
++    )
++  end
++
++  def resolve_site_segment_id(site_id, segment_id)
++      when is_integer(site_id) and is_binary(segment_id) and byte_size(segment_id) < 32 do
++    case Integer.parse(String.trim(segment_id)) do
++      {parsed, ""} -> resolve_site_segment_id(site_id, parsed)
++      _ -> nil
++    end
++  end
++
++  def resolve_site_segment_id(_site_id, _segment_id), do: nil
++
+   def get_all_for_site(%Plausible.Site{} = site, site_role) do
+     fields = [:id, :name, :type, :inserted_at, :updated_at, :segment_data]
+ 
+diff --git a/lib/plausible/site/shared_link.ex b/lib/plausible/site/shared_link.ex
+index ba540c7..9363e24 100644
+--- a/lib/plausible/site/shared_link.ex
++++ b/lib/plausible/site/shared_link.ex
+@@ -4,6 +4,10 @@ defmodule Plausible.Site.SharedLink do
+ 
+   @type t() :: %__MODULE__{}
+ 
++  # Marker for a segment selection that was not submitted at all: in that case
++  # whatever segment is linked, if any, is left as it is.
++  @segment_not_submitted :__segment_not_submitted__
++
+   schema "shared_links" do
+     belongs_to :site, Plausible.Site
+     field :name, :string
+@@ -16,8 +20,12 @@ defmodule Plausible.Site.SharedLink do
+   end
+ 
+   def changeset(link, attrs \\ %{}, opts \\ []) do
++    {segment_id, attrs} = pop_segment_id(attrs)
++
+     link
+-    |> cast(attrs, [:slug, :password, :name, :segment_id])
++    # slug is a secret, generated server-side: it can never be set from input
++    |> cast(attrs, [:password, :name])
++    |> put_segment_id(segment_id)
+     |> validate_required([:slug, :name])
+     |> validate_special_name(opts)
+     |> unique_constraint(:slug)
+@@ -26,6 +34,32 @@ defmodule Plausible.Site.SharedLink do
+     |> hash_password()
+   end
+ 
++  defp pop_segment_id(attrs) when is_map(attrs) do
++    case Map.pop(attrs, "segment_id", @segment_not_submitted) do
++      {@segment_not_submitted, attrs} ->
++        Map.pop(attrs, :segment_id, @segment_not_submitted)
++
++      {segment_id, attrs} ->
++        {segment_id, attrs}
++    end
++  end
++
++  defp pop_segment_id(attrs), do: {@segment_not_submitted, attrs}
++
++  # The segment selection comes from user input, so it is only honored when it
++  # names one of the site's own segments. Anything else - an empty, malformed,
++  # nonexistent or another site's segment - leaves the link without a segment
++  # instead of failing or linking unrelated data.
++  defp put_segment_id(changeset, @segment_not_submitted), do: changeset
++
++  defp put_segment_id(changeset, segment_id) do
++    change(
++      changeset,
++      segment_id:
++        Plausible.Segments.resolve_site_segment_id(get_field(changeset, :site_id), segment_id)
++    )
++  end
++
+   defp validate_special_name(changeset, opts) do
+     name = get_change(changeset, :name)
+ 
+diff --git a/test/plausible_web/live/shared_link_settings/form_test.exs b/test/plausible_web/live/shared_link_settings/form_test.exs
+index 04b5a80..06398f1 100644
+--- a/test/plausible_web/live/shared_link_settings/form_test.exs
++++ b/test/plausible_web/live/shared_link_settings/form_test.exs
+@@ -281,6 +281,273 @@ defmodule PlausibleWeb.Live.SharedLinkSettings.FormTest do
+       assert html =~ "New shared link" or
+                html =~ "Your current subscription plan does not include Shared Links"
+     end
++
++    test "editing a shared link keeps its secret url slug", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      shared_link = insert(:shared_link, site: site, name: "Original Name")
++
++      lv = get_liveview(conn, session)
++      edit_link(lv, shared_link)
++
++      lv
++      |> find_form()
++      |> render_submit(%{
++        shared_link: %{name: "Updated Name", slug: "slug-chosen-by-an-attacker"}
++      })
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++      assert updated.name == "Updated Name"
++      assert updated.slug == shared_link.slug
++      refute updated.slug == "slug-chosen-by-an-attacker"
++    end
++
++    test "editing a shared link cannot take over the slug of another shared link", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      shared_link = insert(:shared_link, site: site, name: "Original Name")
++      other_link = insert(:shared_link, site: site, name: "Other Link")
++
++      lv = get_liveview(conn, session)
++      edit_link(lv, shared_link)
++
++      lv
++      |> find_form()
++      |> render_submit(%{shared_link: %{name: "Updated Name", slug: other_link.slug}})
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++      assert updated.name == "Updated Name"
++      assert updated.slug == shared_link.slug
++      assert Plausible.Repo.reload!(other_link).slug == other_link.slug
++    end
++
++    test "creates a shared link limited to a segment of another site is ignored", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      other_site = insert(:site)
++      other_segment = insert(:segment, type: :site, site: other_site, name: "Foreign Segment")
++
++      lv = get_liveview(conn, session)
++      lv |> element("button#add-shared-link-button") |> render_click()
++
++      lv
++      |> find_form()
++      |> render_submit(%{
++        shared_link: %{name: "Foreign Limited", segment_id: other_segment.id}
++      })
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      shared_link =
++        Plausible.Repo.get_by(Plausible.Site.SharedLink,
++          name: "Foreign Limited",
++          site_id: site.id
++        )
++
++      assert shared_link
++      refute shared_link.segment_id
++    end
++
++    test "updates a shared link to be limited to a segment of the site", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      segment = insert(:segment, type: :site, site: site, name: "Scandinavia")
++      shared_link = insert(:shared_link, site: site, name: "Existing Link")
++
++      lv = get_liveview(conn, session)
++      edit_link(lv, shared_link)
++
++      lv
++      |> find_form()
++      |> render_submit(%{shared_link: %{name: "Limited Link", segment_id: segment.id}})
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++      assert updated.name == "Limited Link"
++      assert updated.segment_id == segment.id
++      assert updated.slug == shared_link.slug
++    end
++
++    test "editing a shared link keeps a segment which was made personal after linking", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      segment = insert(:segment, type: :site, site: site, name: "Scandinavia")
++
++      shared_link =
++        insert(:shared_link, site: site, name: "Existing Link", segment: segment)
++
++      # the same site, but no longer a site segment
++      segment |> Ecto.Changeset.change(type: :personal) |> Plausible.Repo.update!()
++
++      lv = get_liveview(conn, session)
++      edit_link(lv, shared_link)
++
++      lv
++      |> find_form()
++      |> render_submit(%{shared_link: %{name: "Updated Name"}})
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++      assert updated.name == "Updated Name"
++      assert updated.segment_id == segment.id
++    end
++
++    test "editing a shared link ignores a segment of another site and clears the segment", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      segment = insert(:segment, type: :site, site: site, name: "Scandinavia")
++      other_site = insert(:site)
++      other_segment = insert(:segment, type: :site, site: other_site, name: "Foreign Segment")
++
++      shared_link =
++        insert(:shared_link, site: site, name: "Existing Link", segment: segment)
++
++      lv = get_liveview(conn, session)
++      edit_link(lv, shared_link)
++
++      lv
++      |> find_form()
++      |> render_submit(%{
++        shared_link: %{name: "Updated Name", segment_id: other_segment.id}
++      })
++
++      html = render(lv)
++
++      assert html =~ "Shared link saved"
++
++      updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++      assert updated.name == "Updated Name"
++      refute updated.segment_id
++      assert updated.slug == shared_link.slug
++    end
++
++    test "editing a shared link with an unusable segment selection saves the other changes", %{
++      conn: conn,
++      site: site,
++      session: session
++    } do
++      segment = insert(:segment, type: :site, site: site, name: "Scandinavia")
++
++      shared_link =
++        insert(:shared_link, site: site, name: "Existing Link", segment: segment)
++
++      nonexistent_id = Plausible.Repo.aggregate(Plausible.Segments.Segment, :max, :id) + 1
++
++      unusable_selections = [
++        {"empty", ""},
++        {"not numeric", "not-a-segment-id"},
++        {"only partly numeric", "#{segment.id}abc"},
++        {"negative", "-#{segment.id}"},
++        {"zero", "0"},
++        {"nonexistent", to_string(nonexistent_id)},
++        {"too large to be an id", 99_999_999_999_999_999_999},
++        {"too large to be an id given as text", "99999999999999999999999"},
++        {"a list instead of an id", [to_string(segment.id)]},
++        {"a map instead of an id", %{"id" => to_string(segment.id)}}
++      ]
++
++      for {label, selection} <- unusable_selections do
++        # the segment association is restored before every submission, so that
++        # each submission is expected to clear it
++        shared_link
++        |> Ecto.Changeset.change(segment_id: segment.id)
++        |> Plausible.Repo.update!()
++
++        lv = get_liveview(conn, session)
++        edit_link(lv, shared_link)
++
++        lv
++        |> find_form()
++        |> render_submit(%{shared_link: %{name: "Updated Name", segment_id: selection}})
++
++        html = render(lv)
++
++        assert html =~ "Shared link saved", "expected save with #{label} segment selection"
++
++        updated = Plausible.Repo.get!(Plausible.Site.SharedLink, shared_link.id)
++        assert updated.name == "Updated Name", "expected save with #{label} segment selection"
++        refute updated.segment_id, "expected no segment with #{label} segment selection"
++        assert updated.slug == shared_link.slug
++      end
++    end
++
++    test "creating a shared link with an unusable segment selection saves the link without a segment",
++         %{
++           conn: conn,
++           site: site,
++           session: session
++         } do
++      segment = insert(:segment, type: :site, site: site, name: "Scandinavia")
++      other_site = insert(:site)
++      other_segment = insert(:segment, type: :site, site: other_site, name: "Foreign Segment")
++
++      unusable_selections = [
++        {"not numeric", "not-a-segment-id"},
++        {"only partly numeric", "#{segment.id}abc"},
++        {"negative", "-#{segment.id}"},
++        {"nonexistent", "#{segment.id + 100_000}"},
++        {"another site's segment", other_segment.id},
++        {"too large to be an id", 99_999_999_999_999_999_999},
++        {"too large to be an id given as text", "99999999999999999999999"},
++        {"a list instead of an id", [to_string(segment.id)]},
++        {"a map instead of an id", %{"id" => to_string(segment.id)}}
++      ]
++
++      for {label, selection} <- unusable_selections do
++        name = "Link with #{label} selection"
++
++        lv = get_liveview(conn, session)
++        lv |> element("button#add-shared-link-button") |> render_click()
++
++        lv
++        |> find_form()
++        |> render_submit(%{shared_link: %{name: name, segment_id: selection}})
++
++        html = render(lv)
++
++        assert html =~ "Shared link saved", "expected save with #{label} segment selection"
++
++        shared_link =
++          Plausible.Repo.get_by(Plausible.Site.SharedLink, name: name, site_id: site.id)
++
++        assert shared_link, "expected link to be created with #{label} segment selection"
++        refute shared_link.segment_id, "expected no segment with #{label} segment selection"
++      end
++    end
++  end
++
++  defp edit_link(lv, shared_link) do
++    lv
++    |> element(~s|button[phx-click="edit-shared-link"][phx-value-slug="#{shared_link.slug}"]|)
++    |> render_click()
+   end
+ 
+   defp get_liveview(conn, session) do

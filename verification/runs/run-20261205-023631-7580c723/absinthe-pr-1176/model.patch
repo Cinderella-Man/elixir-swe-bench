@@ -1,0 +1,1735 @@
+diff --git a/lib/absinthe/blueprint/schema.ex b/lib/absinthe/blueprint/schema.ex
+index cbaedb4..e5ab7fb 100644
+--- a/lib/absinthe/blueprint/schema.ex
++++ b/lib/absinthe/blueprint/schema.ex
+@@ -117,6 +117,7 @@ defmodule Absinthe.Blueprint.Schema do
+     Schema.InterfaceTypeDefinition,
+     Schema.UnionTypeDefinition,
+     Schema.EnumValueDefinition,
++    Schema.SchemaDeclaration,
+     Schema.TypeExtensionDefinition
+   ]
+ 
+@@ -210,6 +211,23 @@ defmodule Absinthe.Blueprint.Schema do
+     build_types(rest, [%{extend | definition: def} | stack], buff)
+   end
+ 
++  # Fields inside a schema declaration are the operation entries; they live in
++  # `field_definitions` rather than `fields`.
++  defp build_types(
++         [:close | rest],
++         [%Schema.FieldDefinition{} = field, %Schema.SchemaDeclaration{} = declaration | stack],
++         buff
++       ) do
++    field =
++      field
++      |> Map.update!(:middleware, &Enum.reverse/1)
++      |> Map.update!(:arguments, &Enum.reverse/1)
++      |> Map.update!(:triggers, &{:%{}, [], &1})
++      |> Map.put(:function_ref, {__MODULE__, field.identifier})
++
++    build_types(rest, [push(declaration, :field_definitions, field) | stack], buff)
++  end
++
+   defp build_types([:close | rest], [%Schema.FieldDefinition{} = field, obj | stack], buff) do
+     field =
+       field
+@@ -229,6 +247,27 @@ defmodule Absinthe.Blueprint.Schema do
+     build_types(rest, [push(schema, :type_extensions, extension) | stack], buff)
+   end
+ 
++  defp build_types(
++         [:close | rest],
++         [
++           %Schema.SchemaDeclaration{} = declaration,
++           %Schema.TypeExtensionDefinition{} = extend | stack
++         ],
++         buff
++       ) do
++    declaration = Map.update!(declaration, :field_definitions, &Enum.reverse/1)
++    build_types(rest, [%{extend | definition: declaration} | stack], buff)
++  end
++
++  defp build_types(
++         [:close | rest],
++         [%Schema.SchemaDeclaration{} = declaration, schema | stack],
++         buff
++       ) do
++    declaration = Map.update!(declaration, :field_definitions, &Enum.reverse/1)
++    build_types(rest, [push(schema, :type_definitions, declaration) | stack], buff)
++  end
++
+   defp build_types([:close | rest], [%Schema.ObjectTypeDefinition{} = obj, schema | stack], buff) do
+     obj = Map.update!(obj, :fields, &Enum.reverse/1)
+     build_types(rest, [push(schema, :type_definitions, obj) | stack], buff)
+diff --git a/lib/absinthe/blueprint/transform.ex b/lib/absinthe/blueprint/transform.ex
+index 3b4bbe2..74ed66f 100644
+--- a/lib/absinthe/blueprint/transform.ex
++++ b/lib/absinthe/blueprint/transform.ex
+@@ -86,10 +86,12 @@ defmodule Absinthe.Blueprint.Transform do
+     Blueprint.Schema.InterfaceTypeDefinition => [:interfaces, :fields, :directives],
+     Blueprint.Schema.ObjectTypeDefinition => [:interfaces, :fields, :directives],
+     Blueprint.Schema.ScalarTypeDefinition => [:directives],
++    Blueprint.Schema.SchemaDeclaration => [:field_definitions, :directives],
+     Blueprint.Schema.SchemaDefinition => [
+       :directive_definitions,
+       :type_definitions,
+       :type_extensions,
++      :schema_declaration,
+       :directives
+     ],
+     Blueprint.Schema.TypeExtensionDefinition => [:definition],
+@@ -110,6 +112,12 @@ defmodule Absinthe.Blueprint.Transform do
+     Enum.map_reduce(nodes, acc, &walk(&1, &2, pre, post))
+   end
+ 
++  # There is no node here, e.g. an unset `schema_declaration` or a type
++  # extension without a definition yet.
++  def walk(nil, acc, _pre, _post) do
++    {nil, acc}
++  end
++
+   def walk(node, acc, pre, post) do
+     {node, acc} =
+       case pre.(node, acc) do
+diff --git a/lib/absinthe/phase/schema/apply_declaration.ex b/lib/absinthe/phase/schema/apply_declaration.ex
+index f0b4e58..c8de203 100644
+--- a/lib/absinthe/phase/schema/apply_declaration.ex
++++ b/lib/absinthe/phase/schema/apply_declaration.ex
+@@ -3,10 +3,13 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+ 
+   use Absinthe.Phase
+   alias Absinthe.Blueprint
++  alias Absinthe.Blueprint.Schema
+ 
+   @type operation :: :query | :mutation | :subscription
+ 
+-  @type root_mappings :: %{operation() => Blueprint.TypeReference.Name.t()}
++  @type root_mappings :: %{operation() => Blueprint.TypeReference.t()}
++
++  @operations ~w(query mutation subscription)a
+ 
+   def run(blueprint, _opts) do
+     blueprint = process(blueprint)
+@@ -22,44 +25,127 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+     }
+   end
+ 
+-  # Strip the schema declaration out of the schema's type definitions and apply it
++  # Strip the schema declarations and schema extensions out of the schema
++  # definition, merge them together, and apply the result.
+   @spec process_schema_definition(schema_definition :: Blueprint.Schema.SchemaDefinition.t()) ::
+           Blueprint.Schema.SchemaDefinition.t()
+   defp process_schema_definition(schema_definition) do
+-    {declarations, type_defs} =
++    {declarations, type_definitions} =
+       Enum.split_with(
+         schema_definition.type_definitions,
+         &match?(%Blueprint.Schema.SchemaDeclaration{}, &1)
+       )
+ 
+-    # Remove declaration
+-    schema_definition = %{schema_definition | type_definitions: type_defs}
++    {schema_extensions, type_extensions} =
++      Enum.split_with(
++        schema_definition.type_extensions,
++        &match?(
++          %Blueprint.Schema.TypeExtensionDefinition{
++            definition: %Blueprint.Schema.SchemaDeclaration{}
++          },
++          &1
++        )
++      )
++
++    schema_definition = %{
++      schema_definition
++      | type_definitions: type_definitions,
++        type_extensions: type_extensions
++    }
+ 
+     case declarations do
++      [] ->
++        apply_declaration(schema_definition, %Schema.SchemaDeclaration{}, schema_extensions, true)
++
+       [declaration] ->
+-        root_mappings =
+-          declaration
+-          |> extract_root_mappings
++        apply_declaration(schema_definition, declaration, schema_extensions, false)
+ 
++      [declaration | extra_declarations] ->
++        extra_declarations
++        |> Enum.reduce(
++          apply_declaration(schema_definition, declaration, schema_extensions, false),
++          fn declaration, acc ->
++            put_error(acc, error(declaration))
++          end
++        )
++    end
++  end
++
++  # Merge the declaration with any `extend schema` extensions, apply it to the
++  # schema definition, and store it on the schema definition itself.
++  @spec apply_declaration(
++          schema_definition :: Blueprint.Schema.SchemaDefinition.t(),
++          declaration :: Blueprint.Schema.SchemaDeclaration.t(),
++          extensions :: [Blueprint.Schema.TypeExtensionDefinition.t()],
++          inferred? :: boolean
++        ) :: Blueprint.Schema.SchemaDefinition.t()
++  defp apply_declaration(schema_definition, declaration, extensions, inferred?) do
++    declaration =
++      if inferred? do
++        %{declaration | field_definitions: inferred_field_definitions(schema_definition)}
++      else
++        declaration
++      end
++
++    declaration =
++      Enum.reduce(extensions, declaration, fn %{definition: extension}, acc ->
+         %{
+-          schema_definition
+-          | type_definitions:
+-              Enum.map(schema_definition.type_definitions, &maybe_mark_root(&1, root_mappings)),
+-            schema_declaration: declaration
++          acc
++          | directives: acc.directives ++ extension.directives,
++            field_definitions: acc.field_definitions ++ extension.field_definitions
+         }
++      end)
+ 
+-      [] ->
+-        schema_definition
++    declaration = %{
++      declaration
++      | field_definitions: unique_field_definitions(declaration.field_definitions)
++    }
+ 
+-      [_first | extra_declarations] ->
+-        extra_declarations
+-        |> Enum.reduce(schema_definition, fn declaration, acc ->
+-          acc
+-          |> put_error(error(declaration))
+-        end)
++    root_mappings = declaration |> extract_root_mappings
++
++    %{
++      schema_definition
++      | type_definitions:
++          Enum.map(schema_definition.type_definitions, &maybe_mark_root(&1, root_mappings)),
++        schema_declaration: declaration
++    }
++  end
++
++  # A schema without a written declaration has an inferred one, listing every
++  # root object the schema defines.
++  @spec inferred_field_definitions(schema_definition :: Blueprint.Schema.SchemaDefinition.t()) ::
++          [Blueprint.Schema.FieldDefinition.t()]
++  defp inferred_field_definitions(schema_definition) do
++    for identifier <- @operations,
++        type_def = root_type_definition(schema_definition.type_definitions, identifier) do
++      %Schema.FieldDefinition{
++        identifier: identifier,
++        name: to_string(identifier),
++        type: %Blueprint.TypeReference.Name{name: type_def.name},
++        module: schema_definition.module,
++        __reference__: schema_definition.__reference__
++      }
+     end
+   end
+ 
++  # An operation is listed once; an entry from an extension takes the place of
++  # one the declaration already had.
++  @spec unique_field_definitions([Blueprint.Schema.FieldDefinition.t()]) ::
++          [Blueprint.Schema.FieldDefinition.t()]
++  defp unique_field_definitions(field_definitions) do
++    field_definitions
++    |> Enum.reverse()
++    |> Enum.uniq_by(& &1.identifier)
++    |> Enum.reverse()
++  end
++
++  defp root_type_definition(type_definitions, identifier) do
++    Enum.find(type_definitions, fn
++      %Blueprint.Schema.ObjectTypeDefinition{identifier: ^identifier} -> true
++      _ -> false
++    end)
++  end
++
+   # Generate an error for extraneous schema declarations
+   @spec error(declaration :: Blueprint.Schema.SchemaDeclaration.t()) :: Absinthe.Phase.Error.t()
+   defp error(declaration) do
+@@ -76,7 +162,7 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+           root_mappings()
+   defp extract_root_mappings(declaration) do
+     for field_def <- declaration.field_definitions,
+-        field_def.identifier in ~w(query mutation subscription)a,
++        field_def.identifier in @operations,
+         into: %{} do
+       {field_def.identifier, field_def.type}
+     end
+@@ -103,14 +189,28 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+           root_mappings :: root_mappings()
+         ) :: nil | operation()
+   defp operation_root_identifier(type_def, root_mappings) do
+-    match_name = type_def.name
++    Enum.find_value(root_mappings, fn {identifier, type} ->
++      if references?(type, type_def) do
++        identifier
++      end
++    end)
++  end
+ 
+-    Enum.find_value(root_mappings, fn
+-      {ident, %{name: ^match_name}} ->
+-        ident
++  # SDL declarations reference types by name, macro declarations reference the
++  # root objects by their identifier.
++  defp references?(%Blueprint.TypeReference.Name{name: name}, type_def) do
++    name == type_def.name
++  end
+ 
+-      _ ->
+-        false
+-    end)
++  defp references?(%Blueprint.TypeReference.Identifier{id: id}, type_def) do
++    id == type_def.identifier
++  end
++
++  defp references?(type, type_def) when is_atom(type) do
++    type == type_def.identifier
++  end
++
++  defp references?(_, _) do
++    false
+   end
+ end
+diff --git a/lib/absinthe/phase/schema/introspection.ex b/lib/absinthe/phase/schema/introspection.ex
+index b0e8081..65356d0 100644
+--- a/lib/absinthe/phase/schema/introspection.ex
++++ b/lib/absinthe/phase/schema/introspection.ex
+@@ -17,10 +17,63 @@ defmodule Absinthe.Phase.Schema.Introspection do
+   end
+ 
+   def run(blueprint, _opts) do
+-    blueprint = attach_introspection_fields(blueprint)
++    blueprint =
++      blueprint
++      |> attach_introspection_fields()
++      |> attach_schema_description()
++
+     {:ok, blueprint}
+   end
+ 
++  @schema_description_key :__absinthe_schema_description__
++
++  @doc false
++  # Make the schema declaration description available to introspection through
++  # the `__Schema` type. The `__Schema` type keeps its own description.
++  def attach_schema_description(blueprint = %Blueprint{}) do
++    %{
++      blueprint
++      | schema_definitions: Enum.map(blueprint.schema_definitions, &put_schema_description/1)
++    }
++  end
++
++  defp put_schema_description(schema_def) do
++    description =
++      case schema_def.schema_declaration do
++        %{description: description} when is_binary(description) -> String.trim(description)
++        _ -> nil
++      end
++
++    %{
++      schema_def
++      | type_definitions:
++          Enum.map(schema_def.type_definitions, fn
++            %ObjectTypeDefinition{identifier: :__schema} = type_def ->
++              %{
++                type_def
++                | __private__:
++                    Keyword.put(
++                      type_def.__private__,
++                      @schema_description_key,
++                      description
++                    )
++              }
++
++            type_def ->
++              type_def
++          end)
++    }
++  end
++
++  @doc false
++  # The description of the schema, as declared by the schema declaration. `nil`
++  # when the schema has no description.
++  def schema_description(_type = %{__private__: private}) do
++    private[@schema_description_key]
++  end
++
++  def schema_description(_), do: nil
++
+   @doc """
+   Append the given field or fields to the given type
+   """
+diff --git a/lib/absinthe/phase/schema/type_extension_imports.ex b/lib/absinthe/phase/schema/type_extension_imports.ex
+index b09fb2d..77f729b 100644
+--- a/lib/absinthe/phase/schema/type_extension_imports.ex
++++ b/lib/absinthe/phase/schema/type_extension_imports.ex
+@@ -40,12 +40,12 @@ defmodule Absinthe.Phase.Schema.TypeExtensionImports do
+         rejections = Keyword.get(opts, :except, []) |> MapSet.new()
+ 
+         type_extensions =
+-          Enum.reject(other_def.type_extensions, &(&1.definition.identifier in rejections))
++          Enum.reject(other_def.type_extensions, &extension_identifier_matches?(&1, rejections))
+ 
+         type_extensions =
+           case Keyword.fetch(opts, :only) do
+             {:ok, selections} ->
+-              Enum.filter(type_extensions, &(&1.definition.identifier in selections))
++              Enum.filter(type_extensions, &extension_identifier_matches?(&1, selections))
+ 
+             _ ->
+               type_extensions
+@@ -88,6 +88,13 @@ defmodule Absinthe.Phase.Schema.TypeExtensionImports do
+       {:error, reason}
+   end
+ 
++  defp extension_identifier_matches?(%{definition: definition}, list) do
++    case Map.fetch(definition || %{}, :identifier) do
++      {:ok, identifier} -> identifier in list
++      :error -> false
++    end
++  end
++
+   # Generate an error when loading module fails
+   @spec error(module :: module(), error :: :embedded | :badfile | :nofile | :on_load_failure) ::
+           Absinthe.Phase.Error.t()
+diff --git a/lib/absinthe/phase/schema/type_imports.ex b/lib/absinthe/phase/schema/type_imports.ex
+index 78b0c78..eeb7273 100644
+--- a/lib/absinthe/phase/schema/type_imports.ex
++++ b/lib/absinthe/phase/schema/type_imports.ex
+@@ -40,7 +40,10 @@ defmodule Absinthe.Phase.Schema.TypeImports do
+         rejections =
+           MapSet.new([:query, :mutation, :subscription] ++ Keyword.get(opts, :except, []))
+ 
+-        types = Enum.reject(other_def.type_definitions, &(&1.identifier in rejections))
++        # Schema declarations are not types; a schema declares its own.
++        types = Enum.reject(other_def.type_definitions, &match?(%Schema.SchemaDeclaration{}, &1))
++
++        types = Enum.reject(types, &(&1.identifier in rejections))
+ 
+         types =
+           case Keyword.fetch(opts, :only) do
+diff --git a/lib/absinthe/phase/schema/validation/type_references_exist.ex b/lib/absinthe/phase/schema/validation/type_references_exist.ex
+index c1ea0c9..2809e9f 100644
+--- a/lib/absinthe/phase/schema/validation/type_references_exist.ex
++++ b/lib/absinthe/phase/schema/validation/type_references_exist.ex
+@@ -50,7 +50,14 @@ defmodule Absinthe.Phase.Schema.Validation.TypeReferencesExist do
+   end
+ 
+   def validate_types(%Blueprint.Schema.TypeExtensionDefinition{} = extension, types) do
+-    check_or_error(extension, extension.definition.identifier, types)
++    case extension.definition do
++      # Schema extensions are validated as part of the schema declaration
++      %Blueprint.Schema.SchemaDeclaration{} ->
++        extension
++
++      definition ->
++        check_or_error(extension, definition.identifier, types)
++    end
+   end
+ 
+   @no_types [
+diff --git a/lib/absinthe/schema/notation.ex b/lib/absinthe/schema/notation.ex
+index 5c8c488..9731689 100644
+--- a/lib/absinthe/schema/notation.ex
++++ b/lib/absinthe/schema/notation.ex
+@@ -155,6 +155,72 @@ defmodule Absinthe.Schema.Notation do
+     |> record_trigger!(List.wrap(mutations), attrs)
+   end
+ 
++  # SCHEMA
++
++  @placement {:schema, [toplevel: true]}
++  @doc """
++  Declare the schema.
++
++  The schema declaration describes the schema itself: it can hold a
++  `description`, type system `directive`s, and the operation entries naming the
++  root object for each operation, e.g. `field :query, :query`.
++
++  In macro schemas the roots are the objects defined with the `query`,
++  `mutation` and `subscription` macros; the operation entries describe those
++  roots, they do not create them.
++
++  ## Placement
++
++  #{Utils.placement_docs(@placement)}
++
++  ## Examples
++
++  ```
++  schema do
++    description "Catalog API"
++    directive :feature, name: "catalog"
++    field :query, :query
++    field :mutation, :mutation
++  end
++  ```
++
++  The declaration can be extended, any number of times, with
++  `extend schema/1`:
++
++  ```
++  extend schema do
++    directive :feature, name: "extended"
++  end
++  ```
++  """
++  defmacro schema(do: block) do
++    __CALLER__
++    |> recordable!(:schema, @placement[:schema])
++    |> record_schema_declaration!(block)
++  end
++
++  @doc false
++  # Record a schema declaration, or, when used from `extend schema`, the
++  # declaration holding the extension's contents.
++  def record_schema_declaration!(env, block) do
++    attrs =
++      []
++      |> Keyword.put(:module, env.module)
++      |> put_reference(env)
++
++    definition = struct!(Schema.SchemaDeclaration, attrs)
++
++    ref = put_attr(env.module, definition)
++
++    push_stack(env.module, :absinthe_scope_stack, :schema_declaration)
++
++    [
++      get_desc(ref),
++      block,
++      quote(do: unquote(__MODULE__).close_scope())
++    ]
++  end
++
+   # OBJECT
+ 
+   @placement {:object, [toplevel: true, extend: true]}
+@@ -188,13 +254,23 @@ defmodule Absinthe.Schema.Notation do
+   @reserved_identifiers ~w(query mutation subscription)a
+   defmacro object(identifier, attrs \\ [], block)
+ 
+-  defmacro object(identifier, _attrs, _block) when identifier in @reserved_identifiers do
+-    raise Absinthe.Schema.Notation.Error,
+-          "Invalid schema notation: cannot create an `object` " <>
+-            "with reserved identifier `#{identifier}`"
++  defmacro object(identifier, attrs, block) when identifier in @reserved_identifiers do
++    case Module.get_attribute(__CALLER__.module, :absinthe_scope_stack) do
++      [:extend | _] ->
++        record_object!(__CALLER__, identifier, attrs, block)
++
++      _ ->
++        raise Absinthe.Schema.Notation.Error,
++              "Invalid schema notation: cannot create an `object` " <>
++                "with reserved identifier `#{identifier}`"
++    end
+   end
+ 
+-  defmacro object(identifier, attrs, do: block) do
++  defmacro object(identifier, attrs, block) do
++    record_object!(__CALLER__, identifier, attrs, block)
++  end
++
++  defp record_object!(env, identifier, attrs, block) do
+     block = block_from_directive_attrs(attrs, block)
+ 
+     {attrs, block} =
+@@ -212,7 +288,7 @@ defmodule Absinthe.Schema.Notation do
+           {attrs, block}
+       end
+ 
+-    __CALLER__
++    env
+     |> recordable!(:object, @placement[:object])
+     |> record!(
+       Schema.ObjectTypeDefinition,
+@@ -272,6 +348,20 @@ defmodule Absinthe.Schema.Notation do
+     end
+   end
+   ```
++
++  The root objects defined with `query`, `mutation` and `subscription` can be
++  extended in the same way, and the schema declaration itself is extended with
++  `extend schema`:
++
++  ```
++  extend object :query do
++    field :other_thing, :string
++  end
++
++  extend schema do
++    directive :feature, name: "extended"
++  end
++  ```
+   """
+   @extendable_types [
+     :enum,
+@@ -300,6 +390,26 @@ defmodule Absinthe.Schema.Notation do
+     |> record_extend!([], block, [])
+   end
+ 
++  @doc false
++  # `extend schema do ... end` extends the schema declaration, adding directives
++  # and operation entries to it.
++  defmacro extend({:schema, _meta, nil}, do: block) do
++    env = recordable!(__CALLER__, :extend, @placement[:extend])
++
++    attrs =
++      []
++      |> Keyword.put(:module, env.module)
++      |> put_reference(env)
++
++    put_attr(env.module, struct!(Schema.TypeExtensionDefinition, attrs))
++    push_stack(env.module, :absinthe_scope_stack, :extend)
++
++    [
++      record_schema_declaration!(env, block),
++      quote(do: unquote(__MODULE__).close_scope())
++    ]
++  end
++
+   @placement {:deprecate, [under: [:field]]}
+   @doc """
+   Mark a field as deprecated
+@@ -477,7 +587,7 @@ defmodule Absinthe.Schema.Notation do
+   end
+ 
+   # FIELDS
+-  @placement {:field, [under: [:input_object, :interface, :object]]}
++  @placement {:field, [under: [:input_object, :interface, :object, :schema_declaration]]}
+   @doc """
+   Defines a GraphQL field
+ 
+@@ -541,6 +651,10 @@ defmodule Absinthe.Schema.Notation do
+   all objects under the covers, and thus you'll find `field` definitions under
+   those as well.
+ 
++  Inside a `schema` declaration -- and inside `extend schema` -- a `field` is an
++  operation entry, naming the root object of an operation, e.g.
++  `field :query, :query`.
++
+   ## Examples
+   ```
+   field :id, :id
+@@ -932,6 +1046,7 @@ defmodule Absinthe.Schema.Notation do
+                   :interface,
+                   :object,
+                   :scalar,
++                  :schema_declaration,
+                   :union,
+                   :value
+                 ]
+diff --git a/lib/absinthe/schema/notation/sdl.ex b/lib/absinthe/schema/notation/sdl.ex
+index 52f5615..1d44da0 100644
+--- a/lib/absinthe/schema/notation/sdl.ex
++++ b/lib/absinthe/schema/notation/sdl.ex
+@@ -65,6 +65,20 @@ defmodule Absinthe.Schema.Notation.SDL do
+     |> do_put_ref(ref, opts)
+   end
+ 
++  defp put_ref(%{field_definitions: field_definitions, directives: directives} = node, ref, opts) do
++    %{
++      node
++      | field_definitions: Enum.map(field_definitions, &put_ref(&1, ref, opts)),
++        directives: Enum.map(directives, &put_ref(&1, ref, opts))
++    }
++    |> do_put_ref(ref, opts)
++  end
++
++  defp put_ref(%{field_definitions: field_definitions} = node, ref, opts) do
++    %{node | field_definitions: Enum.map(field_definitions, &put_ref(&1, ref, opts))}
++    |> do_put_ref(ref, opts)
++  end
++
+   defp put_ref(%{directives: directives} = node, ref, opts) do
+     %{node | directives: Enum.map(directives, &put_ref(&1, ref, opts))}
+     |> do_put_ref(ref, opts)
+diff --git a/lib/absinthe/schema/notation/sdl_render.ex b/lib/absinthe/schema/notation/sdl_render.ex
+index bacf1d2..471f0d7 100644
+--- a/lib/absinthe/schema/notation/sdl_render.ex
++++ b/lib/absinthe/schema/notation/sdl_render.ex
+@@ -43,8 +43,7 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+         %{
+           query: Enum.find(type_definitions, &(&1.identifier == :query)),
+           mutation: Enum.find(type_definitions, &(&1.identifier == :mutation)),
+-          subscription: Enum.find(type_definitions, &(&1.identifier == :subscription)),
+-          description: Enum.find(type_definitions, &(&1.identifier == :__schema)).description
++          subscription: Enum.find(type_definitions, &(&1.identifier == :subscription))
+         }
+ 
+     directive_definitions =
+@@ -81,8 +80,7 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+          %{
+            query: query_type,
+            mutation: mutation_type,
+-           subscription: subscription_type,
+-           description: description
++           subscription: subscription_type
+          },
+          _type_definitions
+        ) do
+@@ -99,7 +97,6 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+       "schema",
+       schema_type_docs
+     )
+-    |> description(description)
+   end
+ 
+   @adapter Absinthe.Adapter.LanguageConventions
+@@ -404,6 +401,10 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+     |> render_list(type_definitions, seperator)
+   end
+ 
++  defp render_list([], _type_definitions, _seperator) do
++    empty()
++  end
++
+   defp render_list(items, type_definitions, seperator) do
+     items = Enum.reject(items, &(&1.module in @skip_modules))
+ 
+@@ -415,12 +416,15 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+         false -> [seperator]
+       end
+ 
+-    items
+-    |> Enum.reverse()
+-    |> Enum.reduce(:start, fn
+-      item, :start -> render(item, type_definitions)
+-      item, acc -> concat([render(item, type_definitions)] ++ splitter ++ [acc])
+-    end)
++    case Enum.reverse(items) do
++      [] ->
++        empty()
++
++      [first | rest] ->
++        Enum.reduce(rest, render(first, type_definitions), fn item, acc ->
++          concat([render(item, type_definitions)] ++ splitter ++ [acc])
++        end)
++    end
+   end
+ 
+   defp render_value(%Blueprint.Input.String{value: value}),
+diff --git a/lib/absinthe/type/built_ins/introspection.ex b/lib/absinthe/type/built_ins/introspection.ex
+index 2ff90d1..01966cd 100644
+--- a/lib/absinthe/type/built_ins/introspection.ex
++++ b/lib/absinthe/type/built_ins/introspection.ex
+@@ -8,7 +8,10 @@ defmodule Absinthe.Type.BuiltIns.Introspection do
+ 
+     field :description, :string do
+       resolve(fn _, %{schema: schema} ->
+-        {:ok, Absinthe.Schema.lookup_type(schema, :__schema).description}
++        {:ok,
++         schema
++         |> Absinthe.Schema.lookup_type(:__schema)
++         |> Absinthe.Phase.Schema.Introspection.schema_description()}
+       end)
+     end
+ 
+diff --git a/test/absinthe/integration/execution/introspection/full_test.exs b/test/absinthe/integration/execution/introspection/full_test.exs
+index e4fa380..e4e2a26 100644
+--- a/test/absinthe/integration/execution/introspection/full_test.exs
++++ b/test/absinthe/integration/execution/introspection/full_test.exs
+@@ -5,7 +5,7 @@ defmodule Elixir.Absinthe.Integration.Execution.Introspection.FullTest do
+     result = Absinthe.Schema.introspect(Absinthe.Fixtures.ContactSchema)
+     {:ok, %{data: %{"__schema" => schema}}} = result
+ 
+-    assert schema["description"] == "Represents a schema"
++    assert schema["description"] == nil
+     assert schema["queryType"]
+     assert schema["mutationType"]
+     assert schema["subscriptionType"]
+diff --git a/test/absinthe/schema/notation_test.exs b/test/absinthe/schema/notation_test.exs
+index 87a40ac..86503e4 100644
+--- a/test/absinthe/schema/notation_test.exs
++++ b/test/absinthe/schema/notation_test.exs
+@@ -109,7 +109,7 @@ defmodule Absinthe.Schema.NotationTest do
+         """
+         field :foo, :string
+         """,
+-        "Invalid schema notation: `field` must only be used within `input_object`, `interface`, `object`. Was used in `schema`."
++        "Invalid schema notation: `field` must only be used within `input_object`, `interface`, `object`, `schema_declaration`. Was used in `schema`."
+       )
+     end
+   end
+diff --git a/test/absinthe/schema/schema_declaration_test.exs b/test/absinthe/schema/schema_declaration_test.exs
+new file mode 100644
+index 0000000..9661d54
+--- /dev/null
++++ b/test/absinthe/schema/schema_declaration_test.exs
+@@ -0,0 +1,926 @@
++defmodule Absinthe.Schema.SchemaDeclarationTest do
++  use ExUnit.Case, async: true
++
++  defmodule Prototype do
++    use Absinthe.Schema.Prototype
++
++    directive :feature do
++      arg :name, :string
++
++      on [:schema, :object]
++
++      expand(fn _args, node ->
++        %{node | __private__: Keyword.put(node.__private__, :feature, true)}
++      end)
++    end
++
++    directive :object_only do
++      on [:object]
++    end
++  end
++
++  # Schemas are compiled from source, so that this file can be compiled against
++  # a version of Absinthe without the schema declaration notation.
++  defp eval_schema(name, body) do
++    source = """
++    defmodule #{name} do
++      use Absinthe.Schema
++
++      #{body}
++    end
++    """
++
++    case Code.eval_string(source, [], __ENV__) do
++      {{:module, module, _, _}, _env} -> module
++      {{:module, module, _, _}, _binding, _env} -> module
++    end
++  end
++
++  # The rendered `schema` block, broken up into its parts. Neither the order of
++  # its directives nor the order of its operation entries is specified.
++  defp declaration(sdl) do
++    block =
++      sdl
++      |> String.split("\n\n")
++      |> hd()
++
++    [header, body] = String.split(block, "{", parts: 2)
++
++    entries =
++      body
++      |> String.split("}")
++      |> hd()
++      |> String.split("\n", trim: true)
++      |> Enum.map(&String.trim/1)
++
++    lines = String.split(header, "\n")
++
++    schema_line =
++      lines
++      |> List.last()
++      |> String.trim()
++
++    description =
++      case lines |> Enum.drop(-1) |> Enum.join("\n") do
++        "" -> nil
++        description -> description
++      end
++
++    directives =
++      case String.split(schema_line, " @") do
++        [_schema] -> []
++        [_schema | applied] -> Enum.map(applied, &("@" <> &1))
++      end
++
++    %{
++      description: description,
++      directives: Enum.sort(directives),
++      entries: Enum.sort(entries)
++    }
++  end
++
++  defp introspect(schema) do
++    Absinthe.run!(
++      """
++      {
++        __schema {
++          description
++          queryType { name }
++          mutationType { name }
++          subscriptionType { name }
++        }
++      }
++      """,
++      schema
++    ).data["__schema"]
++  end
++
++  describe "macro schema declarations" do
++    test "renders description, directives and operation entries" do
++      schema =
++        eval_schema("DeclaredMacroSchema", """
++        @prototype_schema Prototype
++
++        schema do
++          description "Catalog API"
++          directive :feature, name: "catalog"
++          field :query, :query
++          field :mutation, :mutation
++        end
++
++        query do
++          field :ping, :string
++        end
++
++        mutation name: "Writes" do
++          field :touch, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"Catalog API"|,
++               directives: [~s|@feature(name: "catalog")|],
++               entries: ["mutation: Writes", "query: RootQueryType"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => "Catalog API",
++               "queryType" => %{"name" => "RootQueryType"},
++               "mutationType" => %{"name" => "Writes"},
++               "subscriptionType" => nil
++             }
++    end
++
++    test "operations execute against the declared roots" do
++      schema =
++        eval_schema("DeclaredExecutingMacroSchema", """
++        schema do
++          field :query, :query
++          field :mutation, :mutation
++        end
++
++        query do
++          field :ping, :string,
++            resolve: fn _, _, _ -> {:ok, "pong"} end
++        end
++
++        mutation do
++          field :touch, :string,
++            resolve: fn _, _, _ -> {:ok, "touched"} end
++        end
++        """)
++
++      assert Absinthe.run!("{ ping }", schema).data == %{"ping" => "pong"}
++      assert Absinthe.run!("mutation { touch }", schema).data == %{"touch" => "touched"}
++    end
++
++    test "a root the declaration does not list still executes, but is not listed" do
++      schema =
++        eval_schema("PartiallyDeclaredMacroSchema", """
++        schema do
++          field :query, :query
++        end
++
++        query do
++          field :ping, :string
++        end
++
++        mutation do
++          field :touch, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [],
++               entries: ["query: RootQueryType"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => nil,
++               "queryType" => %{"name" => "RootQueryType"},
++               "mutationType" => %{"name" => "RootMutationType"},
++               "subscriptionType" => nil
++             }
++
++      assert Absinthe.run!("mutation { touch }", schema).data == %{"touch" => nil}
++    end
++
++    test "has no description unless one is declared" do
++      schema =
++        eval_schema("UndeclaredMacroSchema", """
++        query do
++          field :ping, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [],
++               entries: ["query: RootQueryType"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => nil,
++               "queryType" => %{"name" => "RootQueryType"},
++               "mutationType" => nil,
++               "subscriptionType" => nil
++             }
++    end
++
++    test "the __Schema introspection type keeps its own description" do
++      schema =
++        eval_schema("SchemaTypeDescriptionSchema", """
++        schema do
++          description "Catalog API"
++          field :query, :query
++        end
++
++        query do
++          field :ping, :string
++        end
++        """)
++
++      query = """
++      { __type(name: "__Schema") { name description } }
++      """
++
++      assert Absinthe.run!(query, schema).data == %{
++               "__type" => %{
++                 "name" => "__Schema",
++                 "description" => "Represents a schema"
++               }
++             }
++    end
++
++    test "renders a multi line description as a block string" do
++      schema =
++        eval_schema("MultilineDescriptionSchema", ~S'''
++        schema do
++          description """
++          Here be
++          a description
++          """
++
++          field :query, :query
++        end
++
++        query do
++          field :ping, :string
++        end
++        ''')
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"""\nHere be\na description\n"""|,
++               directives: [],
++               entries: ["query: RootQueryType"]
++             }
++
++      assert introspect(schema)["description"] == "Here be\na description"
++    end
++
++    test "lists every root the schema defines when no declaration is written" do
++      schema =
++        eval_schema("InferredDeclarationSchema", """
++        query do
++          field :ping, :string
++        end
++
++        mutation do
++          field :touch, :string
++        end
++
++        subscription do
++          field :listen, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [],
++               entries: [
++                 "mutation: RootMutationType",
++                 "query: RootQueryType",
++                 "subscription: RootSubscriptionType"
++               ]
++             }
++    end
++  end
++
++  describe "extending a macro schema declaration" do
++    test "adds directives and operation entries without changing the description" do
++      schema =
++        eval_schema("ExtendedDeclarationSchema", """
++        @prototype_schema Prototype
++
++        schema do
++          description "Catalog API"
++          directive :feature, name: "catalog"
++          field :query, :query
++        end
++
++        extend schema do
++          directive :feature, name: "one"
++          field :mutation, :mutation
++        end
++
++        extend schema do
++          directive :feature, name: "two"
++          field :subscription, :subscription
++        end
++
++        query do
++          field :ping, :string
++        end
++
++        mutation do
++          field :touch, :string
++        end
++
++        subscription do
++          field :listen, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"Catalog API"|,
++               directives: [
++                 ~s|@feature(name: "catalog")|,
++                 ~s|@feature(name: "one")|,
++                 ~s|@feature(name: "two")|
++               ],
++               entries: [
++                 "mutation: RootMutationType",
++                 "query: RootQueryType",
++                 "subscription: RootSubscriptionType"
++               ]
++             }
++
++      assert introspect(schema) == %{
++               "description" => "Catalog API",
++               "queryType" => %{"name" => "RootQueryType"},
++               "mutationType" => %{"name" => "RootMutationType"},
++               "subscriptionType" => %{"name" => "RootSubscriptionType"}
++             }
++    end
++
++    test "an operation is listed only once" do
++      schema =
++        eval_schema("ListedOnceSchema", """
++        @prototype_schema Prototype
++
++        schema do
++          field :query, :query
++        end
++
++        extend schema do
++          field :mutation, :mutation
++        end
++
++        extend schema do
++          field :mutation, :mutation
++        end
++
++        query do
++          field :ping, :string
++        end
++
++        mutation do
++          field :touch, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [],
++               entries: ["mutation: RootMutationType", "query: RootQueryType"]
++             }
++    end
++
++    test "extends an inferred declaration" do
++      schema =
++        eval_schema("ExtendedInferredSchema", """
++        @prototype_schema Prototype
++
++        extend schema do
++          directive :feature, name: "extended"
++        end
++
++        query do
++          field :ping, :string
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [~s|@feature(name: "extended")|],
++               entries: ["query: RootQueryType"]
++             }
++
++      assert introspect(schema)["description"] == nil
++    end
++  end
++
++  describe "extending root objects" do
++    test "extends the query, mutation and subscription objects" do
++      schema =
++        eval_schema("ExtendedRootsSchema", """
++        @prototype_schema Prototype
++
++        query do
++          field :ping, :string
++        end
++
++        mutation do
++          field :touch, :string
++        end
++
++        subscription do
++          field :listen, :string
++        end
++
++        extend object :query do
++          directive :feature, name: ":query"
++
++          field :pong, :string,
++            resolve: fn _, _, _ -> {:ok, "pong"} end
++        end
++
++        extend object(:mutation) do
++          field :touched, :string
++        end
++
++        extend object(:subscription) do
++          field :listened, :string
++        end
++        """)
++
++      sdl = Absinthe.Schema.to_sdl(schema)
++
++      assert declaration(sdl) == %{
++               description: nil,
++               directives: [],
++               entries: [
++                 "mutation: RootMutationType",
++                 "query: RootQueryType",
++                 "subscription: RootSubscriptionType"
++               ]
++             }
++
++      assert sdl =~ ~s|type RootQueryType @feature(name: ":query") {|
++
++      assert Absinthe.run!("{ ping pong }", schema).data == %{"ping" => nil, "pong" => "pong"}
++
++      query = """
++      { __type(name: "RootMutationType") { fields { name } } }
++      """
++
++      assert Absinthe.run!(query, schema).data == %{
++               "__type" => %{
++                 "fields" => [%{"name" => "touch"}, %{"name" => "touched"}]
++               }
++             }
++    end
++
++    test "extends a root object defined after the extension" do
++      schema =
++        eval_schema("LateRootExtensionSchema", """
++        extend object(:query) do
++          field :pong, :string,
++            resolve: fn _, _, _ -> {:ok, "pong"} end
++        end
++
++        query do
++          field :ping, :string,
++            resolve: fn _, _, _ -> {:ok, "ping"} end
++        end
++        """)
++
++      assert Absinthe.run!("{ ping pong }", schema).data == %{
++               "ping" => "ping",
++               "pong" => "pong"
++             }
++    end
++
++    test "fails when the root object is not defined" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("ExtendedMissingRootSchema", """
++        query do
++        end
++
++        extend object(:mutation) do
++          field :touch, :string
++        end
++        """)
++      end
++    end
++
++    test "still rejects objects with reserved identifiers" do
++      message =
++        "Invalid schema notation: cannot create an `object` with reserved identifier `query`"
++
++      assert_raise Absinthe.Schema.Notation.Error, message, fn ->
++        eval_schema("ReservedIdentifierSchema", """
++        object :query do
++          field :ping, :string
++        end
++        """)
++      end
++
++      for identifier <- ~w(mutation subscription) do
++        assert_raise Absinthe.Schema.Notation.Error, fn ->
++          eval_schema("ReservedIdentifier#{Macro.camelize(identifier)}Schema", """
++          query do
++          end
++
++          object :#{identifier} do
++            field :thing, :string
++          end
++          """)
++        end
++      end
++    end
++  end
++
++  describe "SDL schema declarations" do
++    test "the declared description and directives take effect" do
++      schema =
++        eval_schema("SdlDeclaredSchema", """
++        @prototype_schema Prototype
++
++        import_sdl \"""
++        "Catalog API"
++        schema @feature(name: "catalog") {
++          query: Query
++          mutation: Writes
++        }
++
++        type Query {
++          ping: String
++        }
++
++        type Writes {
++          touch: String
++        }
++        \"""
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"Catalog API"|,
++               directives: [~s|@feature(name: "catalog")|],
++               entries: ["mutation: Writes", "query: Query"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => "Catalog API",
++               "queryType" => %{"name" => "Query"},
++               "mutationType" => %{"name" => "Writes"},
++               "subscriptionType" => nil
++             }
++    end
++
++    test "an SDL extension adds directives and becomes the root of its operation" do
++      schema =
++        eval_schema("SdlExtendedSchema", """
++        @prototype_schema Prototype
++
++        import_sdl \"\"\"
++        schema {
++          query: Query
++        }
++
++        type Query {
++          ping: String
++        }
++
++        type Writes {
++          touch: String
++        }
++
++        extend schema @feature(name: "extended") {
++          mutation: Writes
++        }
++        \"\"\"
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [~s|@feature(name: "extended")|],
++               entries: ["mutation: Writes", "query: Query"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => nil,
++               "queryType" => %{"name" => "Query"},
++               "mutationType" => %{"name" => "Writes"},
++               "subscriptionType" => nil
++             }
++
++      assert Absinthe.run!("mutation { touch }", schema).data == %{"touch" => nil}
++    end
++
++    test "an SDL extension adds to the inferred declaration" do
++      schema =
++        eval_schema("SdlExtendedInferredSchema", """
++        @prototype_schema Prototype
++
++        import_sdl \"\"\"
++        type Query {
++          ping: String
++        }
++
++        type Writes {
++          touch: String
++        }
++
++        extend schema @feature(name: "one") {
++          mutation: Writes
++        }
++
++        extend schema @feature(name: "two")
++        \"\"\"
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: nil,
++               directives: [~s|@feature(name: "one")|, ~s|@feature(name: "two")|],
++               entries: ["mutation: Writes", "query: Query"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => nil,
++               "queryType" => %{"name" => "Query"},
++               "mutationType" => %{"name" => "Writes"},
++               "subscriptionType" => nil
++             }
++    end
++
++    test "the declaration gathers the directives and entries of every extension" do
++      schema =
++        eval_schema("SdlManyExtensionsSchema", """
++        @prototype_schema Prototype
++
++        import_sdl \"\"\"
++        "Description of the schema"
++        schema @feature(name: "x") {
++          query: Query
++          mutation: Writes
++        }
++
++        type Query {
++          ping: String
++        }
++
++        type Writes {
++          touch: String
++        }
++
++        type Feed {
++          listen: String
++        }
++
++        extend schema @feature(name: "y") {
++          subscription: Feed
++        }
++
++        extend schema @feature(name: "z")
++        \"\"\"
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"Description of the schema"|,
++               directives: [
++                 ~s|@feature(name: "x")|,
++                 ~s|@feature(name: "y")|,
++                 ~s|@feature(name: "z")|
++               ],
++               entries: [
++                 "mutation: Writes",
++                 "query: Query",
++                 "subscription: Feed"
++               ]
++             }
++
++      assert introspect(schema) == %{
++               "description" => "Description of the schema",
++               "queryType" => %{"name" => "Query"},
++               "mutationType" => %{"name" => "Writes"},
++               "subscriptionType" => %{"name" => "Feed"}
++             }
++    end
++
++    test "an SDL directive on a declaration must be defined for the schema location" do
++      assert_raise Absinthe.Schema.Error,
++                   ~r/Directive `object_only' may not be used on SCHEMA/,
++                   fn ->
++                     eval_schema("SdlMisplacedDirectiveSchema", """
++                     @prototype_schema Prototype
++
++                     import_sdl \"""
++                     schema @object_only {
++                       query: Query
++                     }
++
++                     type Query {
++                       ping: String
++                     }
++                     \"""
++                     """)
++                   end
++    end
++
++    test "an SDL directive on a declaration must be known" do
++      assert_raise Absinthe.Schema.Error, ~r/Unknown directive `nope'/, fn ->
++        eval_schema("SdlUnknownDirectiveSchema", """
++        import_sdl \"""
++        schema @nope {
++          query: Query
++        }
++
++        type Query {
++          ping: String
++        }
++        \"""
++        """)
++      end
++    end
++  end
++
++  describe "errors" do
++    test "rejects more than one macro declaration" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("TwoDeclarationsSchema", """
++        query do
++        end
++
++        schema do
++          field :query, :query
++        end
++
++        schema do
++          field :query, :query
++        end
++        """)
++      end
++    end
++
++    test "rejects more than one SDL declaration" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("TwoSdlDeclarationsSchema", """
++        import_sdl \"""
++        schema {
++          query: Query
++        }
++
++        schema {
++          query: Query
++        }
++
++        type Query {
++          ping: String
++        }
++        \"""
++        """)
++      end
++    end
++
++    test "rejects a declaration that is not toplevel" do
++      assert_raise Absinthe.Schema.Notation.Error, fn ->
++        eval_schema("MisplacedDeclarationSchema", """
++        query do
++        end
++
++        object :thing do
++          schema do
++            field :query, :query
++          end
++        end
++        """)
++      end
++    end
++
++    test "rejects a schema extension that is not toplevel" do
++      assert_raise Absinthe.Schema.Notation.Error, fn ->
++        eval_schema("MisplacedSchemaExtensionSchema", """
++        query do
++        end
++
++        object :thing do
++          extend schema do
++            directive :feature, name: "no"
++          end
++        end
++        """)
++      end
++    end
++
++    test "rejects an unknown directive on a declaration" do
++      assert_raise Absinthe.Schema.Error, ~r/Unknown directive `nope'/, fn ->
++        eval_schema("UnknownDirectiveDeclarationSchema", """
++        query do
++        end
++
++        schema do
++          directive :nope, name: "x"
++          field :query, :query
++        end
++        """)
++      end
++    end
++
++    test "rejects a directive not defined for the schema location on a declaration" do
++      assert_raise Absinthe.Schema.Error,
++                   ~r/Directive `object_only' may not be used on SCHEMA/,
++                   fn ->
++                     eval_schema("MisplacedDirectiveDeclarationSchema", """
++                     @prototype_schema Prototype
++
++                     query do
++                     end
++
++                     schema do
++                       directive :object_only
++                       field :query, :query
++                     end
++                     """)
++                   end
++    end
++
++    test "rejects a directive not defined for the schema location on a schema extension" do
++      assert_raise Absinthe.Schema.Error,
++                   ~r/Directive `object_only' may not be used on SCHEMA/,
++                   fn ->
++                     eval_schema("MisplacedDirectiveExtensionSchema", """
++                     @prototype_schema Prototype
++
++                     query do
++                     end
++
++                     extend schema do
++                       directive :object_only
++                     end
++                     """)
++                   end
++    end
++
++    test "rejects an operation entry naming an undefined type" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("UndefinedRootSchema", """
++        query do
++        end
++
++        schema do
++          field :query, :query
++          field :mutation, :nope
++        end
++        """)
++      end
++    end
++
++    test "rejects an operation entry in an extension naming an undefined type" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("UndefinedExtensionRootSchema", """
++        query do
++        end
++
++        extend schema do
++          field :mutation, :nope
++        end
++        """)
++      end
++    end
++
++    test "rejects an SDL operation entry naming an undefined type" do
++      assert_raise Absinthe.Schema.Error, fn ->
++        eval_schema("UndefinedSdlRootSchema", """
++        import_sdl \"""
++        schema {
++          query: Query
++          mutation: Nope
++        }
++
++        type Query {
++          ping: String
++        }
++        \"""
++        """)
++      end
++    end
++  end
++
++  describe "the persistent term schema provider" do
++    test "behaves like the default schema provider" do
++      schema =
++        eval_schema("PersistentTermDeclarationSchema", """
++        @schema_provider Absinthe.Schema.PersistentTerm
++        @prototype_schema Prototype
++
++        schema do
++          description "Catalog API"
++          directive :feature, name: "catalog"
++          field :query, :query
++        end
++
++        query do
++          field :ping, :string,
++            resolve: fn _, _, _ -> {:ok, "pong"} end
++        end
++        """)
++
++      assert declaration(Absinthe.Schema.to_sdl(schema)) == %{
++               description: ~s|"Catalog API"|,
++               directives: [~s|@feature(name: "catalog")|],
++               entries: ["query: RootQueryType"]
++             }
++
++      assert introspect(schema) == %{
++               "description" => "Catalog API",
++               "queryType" => %{"name" => "RootQueryType"},
++               "mutationType" => nil,
++               "subscriptionType" => nil
++             }
++
++      assert Absinthe.run!("{ ping }", schema).data == %{"ping" => "pong"}
++    end
++  end
++end
+diff --git a/test/absinthe/schema/sdl_render_test.exs b/test/absinthe/schema/sdl_render_test.exs
+index f9d27f3..a574136 100644
+--- a/test/absinthe/schema/sdl_render_test.exs
++++ b/test/absinthe/schema/sdl_render_test.exs
+@@ -240,7 +240,6 @@ defmodule Absinthe.Schema.SdlRenderTest do
+   test "Render SDL from blueprint defined with macros" do
+     assert Absinthe.Schema.to_sdl(MacroTestSchema) ==
+              """
+-             "Represents a schema"
+              schema {
+                query: RootQueryType
+              }
+diff --git a/test/absinthe/schema/type_system_directive_test.exs b/test/absinthe/schema/type_system_directive_test.exs
+index b244038..553b89c 100644
+--- a/test/absinthe/schema/type_system_directive_test.exs
++++ b/test/absinthe/schema/type_system_directive_test.exs
+@@ -179,7 +179,6 @@ defmodule Absinthe.Schema.TypeSystemDirectiveTest do
+   end
+ 
+   @macro_schema_sdl """
+-  "Represents a schema"
+   schema {
+     query: RootQueryType
+   }
+diff --git a/test/absinthe/schema_test.exs b/test/absinthe/schema_test.exs
+index 6f11ba8..557f53f 100644
+--- a/test/absinthe/schema_test.exs
++++ b/test/absinthe/schema_test.exs
+@@ -300,7 +300,7 @@ defmodule Absinthe.SchemaTest do
+   describe "to_sdl/1" do
+     test "return schema sdl" do
+       assert Schema.to_sdl(SourceSchema) == """
+-             \"Represents a schema\"\nschema {\n  query: RootQueryType\n}\n\ntype Foo {\n  name: String\n}\n\n\"can describe query\"\ntype RootQueryType {\n  foo: Foo\n}
++             schema {\n  query: RootQueryType\n}\n\ntype Foo {\n  name: String\n}\n\n\"can describe query\"\ntype RootQueryType {\n  foo: Foo\n}
+              """
+     end
+   end

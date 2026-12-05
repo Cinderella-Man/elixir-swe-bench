@@ -1,0 +1,289 @@
+diff --git a/lib/plausible/application.ex b/lib/plausible/application.ex
+index 2bae31a..ebcaf3f 100644
+--- a/lib/plausible/application.ex
++++ b/lib/plausible/application.ex
+@@ -164,7 +164,11 @@ defmodule Plausible.Application do
+           adapter_opts: [
+             n_lock_partitions: 1,
+             ttl_check_interval: false,
+-            ets_options: [:bag, read_concurrency: true]
++            # one script per tracker script configuration id: the underlying
++            # table must replace previous entries instead of accumulating them,
++            # so that writes and cache refreshes update the script served for a
++            # given id
++            ets_options: [read_concurrency: true]
+           ],
+           warmers: [
+             refresh_all:
+diff --git a/test/plausible_web/plugs/tracker_plug_test.exs b/test/plausible_web/plugs/tracker_plug_test.exs
+index 488b5b2..4bb911d 100644
+--- a/test/plausible_web/plugs/tracker_plug_test.exs
++++ b/test/plausible_web/plugs/tracker_plug_test.exs
+@@ -135,3 +135,267 @@ defmodule PlausibleWeb.TrackerPlugTest do
+     |> response(200)
+   end
+ end
++
++defmodule PlausibleWeb.TrackerPlugCacheTest do
++  @moduledoc """
++  Regression tests for dedicated tracker scripts (`/js/<tracker script
++  configuration id>.js`) served out of `:tracker_script_cache`, the way they
++  are served by a running Community Edition instance.
++
++  Unlike `PlausibleWeb.TrackerPlugTest`, these tests run against the very same
++  cache process that `Plausible.Application` starts in a running instance, and
++  with the application cache enabled. The cache holds exactly one script per
++  tracker script configuration id. It is overwritten on every successful
++  configuration write (see `PlausibleWeb.Tracker`), and refreshed from the
++  database by the periodic cache warmers (`refresh_all/1` and
++  `refresh_updated_recently/1`), which is how changes made by another node -
++  or directly in the database - make it into the scripts we serve.
++
++  These tests cannot be async: the cache is enabled globally and the global
++  `:tracker_script_cache` is written to and refreshed.
++  """
++  use PlausibleWeb.ConnCase, async: false
++
++  alias Plausible.Cache.Adapter
++  alias Plausible.Site.TrackerScriptConfiguration
++  alias PlausibleWeb.Tracker
++  alias PlausibleWeb.TrackerScriptCache
++
++  @tracker_script_cache :tracker_script_cache
++
++  setup do
++    # just like in a running instance, the cache process is up before any request comes in
++    assert Process.whereis(@tracker_script_cache)
++
++    clear_tracker_script_cache()
++    patch_env(Plausible.Cache, enabled: true)
++    assert Plausible.Cache.enabled?()
++
++    on_exit(fn -> clear_tracker_script_cache() end)
++
++    :ok
++  end
++
++  describe "dedicated tracker scripts with the cache enabled" do
++    test "served after creation and after every single update" do
++      site = new_site()
++      other_site = new_site()
++
++      config = create_configuration(site)
++      other_config = create_configuration(other_site, %{file_downloads: true})
++
++      # a brand new configuration is served right away:
++      # no restart and no manual cache refresh needed
++      assert {200, script} = served_script(config.id)
++      assert_script_of(script, site)
++      refute script =~ "outboundLinks:!0"
++      refute script =~ "fileDownloads:!0"
++
++      # ... and every other site keeps its own dedicated script
++      assert {200, other_script} = served_script(other_config.id)
++      assert_script_of(other_script, other_site)
++      assert other_script =~ "fileDownloads:!0"
++
++      # each successful update, including changes back and forth,
++      # has to be reflected by the script we serve
++      for {downloads, links} <- [{true, false}, {false, true}, {true, true}, {false, false}] do
++        Tracker.update_script_configuration!(
++          site,
++          config_params(site, %{file_downloads: downloads, outbound_links: links}),
++          :installation
++        )
++
++        assert {200, script} = served_script(config.id)
++        assert_script_of(script, site)
++        assert_toggle(script, "fileDownloads:!0", downloads)
++        assert_toggle(script, "outboundLinks:!0", links)
++
++        # changing this site's configuration leaves other sites alone
++        assert {200, ^other_script} = served_script(other_config.id)
++      end
++    end
++
++    test "kept up to date by cache refreshes, including changes made outside of this node" do
++      site = new_site()
++
++      config = create_configuration(site)
++
++      assert {200, script} = served_script(config.id)
++      assert_script_of(script, site)
++      refute script =~ "fileDownloads:!0"
++
++      # another node commits a change straight to the database,
++      # so this node only learns about it when the cache is refreshed
++      update_in_database(config, %{file_downloads: true})
++
++      # this is what PlausibleWeb.TrackerScriptCache.RecentlyUpdated does every 30s
++      :ok = TrackerScriptCache.refresh_updated_recently()
++
++      assert {200, script} = served_script(config.id)
++      assert_script_of(script, site)
++      assert script =~ "fileDownloads:!0"
++
++      # a configuration created somewhere else shows up too
++      foreign_site = new_site()
++      foreign_config = insert_config(foreign_site, %{outbound_links: true})
++
++      # this is what PlausibleWeb.TrackerScriptCache.All does periodically
++      :ok = TrackerScriptCache.refresh_all()
++
++      assert {200, foreign_script} = served_script(foreign_config.id)
++      assert_script_of(foreign_script, foreign_site)
++      assert foreign_script =~ "outboundLinks:!0"
++
++      # repeated refreshes keep every script current, and never break serving
++      for {downloads, links} <- [{false, true}, {true, false}, {true, true}] do
++        update_in_database(config, %{file_downloads: downloads, outbound_links: links})
++
++        :ok = TrackerScriptCache.refresh_all()
++        :ok = TrackerScriptCache.refresh_updated_recently()
++        :ok = TrackerScriptCache.refresh_all()
++
++        assert {200, script} = served_script(config.id)
++        assert_script_of(script, site)
++        assert_toggle(script, "fileDownloads:!0", downloads)
++        assert_toggle(script, "outboundLinks:!0", links)
++
++        assert {200, foreign_script} = served_script(foreign_config.id)
++        assert_script_of(foreign_script, foreign_site)
++        assert foreign_script =~ "outboundLinks:!0"
++      end
++    end
++
++    test "unknown tracker script id is a 404" do
++      assert {404, "Not found"} =
++               request_script("pa-a14125a2-000-000-0000-000000000000")
++    end
++  end
++
++  defp config_params(site, opts) do
++    %{
++      installation_type: :manual,
++      track_404_pages: false,
++      hash_based_routing: false,
++      file_downloads: false,
++      outbound_links: false,
++      pageview_props: false,
++      tagged_events: false,
++      revenue_tracking: false,
++      form_submissions: false
++    }
++    |> Map.merge(opts)
++    |> Map.put(:site_id, site.id)
++  end
++
++  defp create_configuration(site, opts \\ %{}) do
++    Tracker.update_script_configuration!(site, config_params(site, opts), :installation)
++  end
++
++  # simulates a write committed by another node: no cache broadcast happens
++  defp insert_config(site, opts) do
++    %TrackerScriptConfiguration{site_id: site.id}
++    |> TrackerScriptConfiguration.installation_changeset(
++      Map.delete(config_params(site, opts), :site_id)
++    )
++    |> Plausible.Repo.insert!()
++  end
++
++  # simulates a write committed by another node: no cache broadcast happens
++  defp update_in_database(config, attrs) do
++    TrackerScriptConfiguration
++    |> Plausible.Repo.get!(config.id)
++    |> TrackerScriptConfiguration.installation_changeset(attrs)
++    |> Plausible.Repo.update!()
++  end
++
++  defp request_script(id) do
++    try do
++      conn = get(build_conn(), "/js/#{id}.js")
++      {conn.status, conn.resp_body}
++    rescue
++      error -> {500, "request raised: " <> Exception.message(error)}
++    catch
++      kind, reason -> {500, "request threw: " <> inspect({kind, reason})}
++    end
++  end
++
++  # writes to the cache from `PlausibleWeb.Tracker` are broadcast
++  # asynchronously, so keep asking until the script is served
++  defp served_script(id) do
++    eventually(
++      fn ->
++        case request_script(id) do
++          {200, body} -> {true, {200, body}}
++          other -> {false, other}
++        end
++      end,
++      50,
++      20
++    ) || request_script(id)
++  end
++
++  defp assert_script_of(script, site) do
++    # one complete script, for this very site, and for no other one
++    assert is_binary(script)
++    assert String.starts_with?(script, "!function(){var")
++    assert String.ends_with?(script, "}();")
++    # exactly one script, with nothing left over from the template
++    assert occurrences(script, "!function(){var") == 1
++    refute script =~ "@config_js"
++    assert script =~ ~s(domain:"#{site.domain}")
++
++    # byte for byte the script built out of the configuration stored in the DB
++    assert script == expected_script(site)
++
++    assert_parses_as_javascript(script)
++  end
++
++  defp expected_script(site) do
++    config_id = Plausible.Repo.get_by!(TrackerScriptConfiguration, site_id: site.id).id
++
++    Tracker.get_tracker_script_configuration_by_id(config_id) |> Tracker.build_script()
++  end
++
++  defp assert_toggle(script, marker, enabled?) do
++    if enabled? do
++      assert script =~ marker
++    else
++      refute script =~ marker
++    end
++  end
++
++  defp occurrences(haystack, needle) do
++    length(String.split(haystack, needle)) - 1
++  end
++
++  defp assert_parses_as_javascript(script) do
++    if node = System.find_executable("node") do
++      path =
++        Path.join(
++          System.tmp_dir!(),
++          "tracker-script-#{:erlang.unique_integer([:positive])}.js"
++        )
++
++      File.write!(path, script)
++
++      try do
++        case System.cmd(node, ["--check", path], stderr_to_stdout: true) do
++          {_, 0} ->
++            :ok
++
++          {output, _} ->
++            flunk("served tracker script is not valid JavaScript: #{output}")
++        end
++      after
++        File.rm(path)
++      end
++    end
++  end
++
++  defp clear_tracker_script_cache() do
++    @tracker_script_cache
++    |> Adapter.keys()
++    |> Enum.to_list()
++    |> Enum.each(&Adapter.delete(@tracker_script_cache, &1))
++  end
++end

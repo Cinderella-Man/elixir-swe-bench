@@ -1,0 +1,250 @@
+diff --git a/lib/livebook/live_markdown/import.ex b/lib/livebook/live_markdown/import.ex
+index af8a195..a039108 100644
+--- a/lib/livebook/live_markdown/import.ex
++++ b/lib/livebook/live_markdown/import.ex
+@@ -632,7 +632,7 @@ defmodule Livebook.LiveMarkdown.Import do
+ 
+     {stamp_verified?, notebook, messages} =
+       with %{"offset" => offset, "stamp" => stamp} <- stamp_data,
+-           {:ok, notebook_source} <- safe_binary_slice(notebook_source, 0, offset),
++           {:ok, notebook_source} <- signed_notebook_source(notebook_source, offset),
+            {:ok, metadata} <- Livebook.Hubs.verify_notebook_stamp(hub, notebook_source, stamp) do
+         notebook = apply_stamp_metadata(notebook, metadata)
+         {true, notebook, []}
+@@ -658,14 +658,60 @@ defmodule Livebook.LiveMarkdown.Import do
+     {%{notebook | teams_enabled: teams_enabled}, stamp_verified?, messages}
+   end
+ 
+-  defp safe_binary_slice(binary, start, size)
+-       when byte_size(binary) < start + size,
+-       do: :error
++  # Extracts the source which the stamp was computed for.
++  #
++  # The stamp only signs the source up to the recorded offset, which
++  # means that any content added after that offset would not be covered
++  # by the signature. To prevent it we require that the stamp annotation
++  # immediately follows the signed source, allowing only whitespace in
++  # between, as it doesn't add any content to the notebook.
++  defp signed_notebook_source(notebook_source, offset)
++       when is_integer(offset) and offset >= 0 and offset <= byte_size(notebook_source) do
++    unsigned_source = binary_part(notebook_source, offset, byte_size(notebook_source) - offset)
++
++    # The stamp annotation is the last element in the document, so the
++    # unsigned source ends with its closing "-->", possibly followed by
++    # whitespace
++    trimmed_unsigned_source = String.trim_trailing(unsigned_source)
++
++    with true <- String.ends_with?(trimmed_unsigned_source, "-->"),
++         comment <-
++           binary_part(trimmed_unsigned_source, 0, byte_size(trimmed_unsigned_source) - 3),
++         {:ok, annotation_offset} <- last_offset(comment, "<!--") do
++      gap = binary_part(unsigned_source, 0, annotation_offset)
++
++      if only_whitespace?(gap) do
++        {:ok, binary_part(notebook_source, 0, offset)}
++      else
++        :error
++      end
++    else
++      _other ->
++        :error
++    end
++  end
++
++  defp signed_notebook_source(_notebook_source, _offset), do: :error
+ 
+-  defp safe_binary_slice(binary, start, size) do
+-    {:ok, binary_slice(binary, start, size)}
++  # Returns the offset at which the last occurrence of `pattern` in `binary` starts
++  defp last_offset(binary, pattern) do
++    case :binary.matches(binary, pattern) do
++      [] ->
++        :error
++
++      matches ->
++        {offset, _length} = List.last(matches)
++        {:ok, offset}
++    end
+   end
+ 
++  defp only_whitespace?(<<>>), do: true
++
++  defp only_whitespace?(<<char, rest::binary>>) when char in [?\s, ?\t, ?\r, ?\n],
++    do: only_whitespace?(rest)
++
++  defp only_whitespace?(_binary), do: false
++
+   defp apply_stamp_metadata(notebook, metadata) do
+     Enum.reduce(metadata, notebook, fn
+       {:hub_secret_names, hub_secret_names}, notebook ->
+diff --git a/test/livebook/live_markdown/import_test.exs b/test/livebook/live_markdown/import_test.exs
+index 928fadc..82d4995 100644
+--- a/test/livebook/live_markdown/import_test.exs
++++ b/test/livebook/live_markdown/import_test.exs
+@@ -1205,6 +1205,137 @@ defmodule Livebook.LiveMarkdown.ImportTest do
+                messages
+     end
+ 
++    test "verifies the stamp of a notebook exported by Livebook" do
++      markdown = signed_notebook_markdown()
++
++      {notebook, %{warnings: [], stamp_verified?: true}} = Import.notebook_from_livemd(markdown)
++
++      assert notebook.name == "My Notebook"
++      assert notebook.hub_secret_names == ["DB_PASSWORD"]
++    end
++
++    test "verifies the stamp of a notebook with a non-ASCII name" do
++      markdown = signed_notebook_markdown("Zażółć gęślą jaźń 🎈")
++
++      {notebook, %{warnings: [], stamp_verified?: true}} = Import.notebook_from_livemd(markdown)
++
++      assert notebook.name == "Zażółć gęślą jaźń 🎈"
++      assert notebook.hub_secret_names == ["DB_PASSWORD"]
++    end
++
++    test "verifies the stamp when only blank lines separate it from the signed content" do
++      markdown = signed_notebook_markdown()
++
++      for blanks <- ["", "\n", " \n", "\t\n", "   \n\t \n", "\n\n\n"] do
++        markdown = insert_before_stamp(markdown, blanks)
++
++        {notebook, %{warnings: [], stamp_verified?: true}} = Import.notebook_from_livemd(markdown)
++
++        assert notebook.hub_secret_names == ["DB_PASSWORD"]
++      end
++    end
++
++    test "verifies the stamp when the notebook itself contains HTML comments" do
++      markdown =
++        %{
++          Notebook.new()
++          | name: "My Notebook",
++            sections: [
++              %{
++                Notebook.Section.new()
++                | name: "Section 1",
++                  cells: [
++                    %{Notebook.Cell.new(:markdown) | source: "Text with <!-- inline comment -->"},
++                    %{Notebook.Cell.new(:code) | source: ~s|"<!-- inside a code cell -->"|}
++                  ]
++              }
++            ],
++            leading_comments: [["<!-- a leading comment -->"]],
++            hub_secret_names: ["DB_PASSWORD"]
++        }
++        |> Livebook.LiveMarkdown.Export.notebook_to_livemd()
++        |> elem(0)
++
++      {notebook, %{warnings: [], stamp_verified?: true}} = Import.notebook_from_livemd(markdown)
++
++      assert notebook.hub_secret_names == ["DB_PASSWORD"]
++    end
++
++    test "does not verify the stamp when content is added between the signed content and the stamp" do
++      markdown = signed_notebook_markdown()
++
++      additions = [
++        {"Elixir code cell", ~S|```elixir
++IO.puts("added")
++```|, "IO.puts(\"added\")", 1},
++        {"Erlang code cell", ~S|```erlang
++hello() ->
++    ok.
++```|, "hello() ->", 1},
++        {"Markdown paragraph", "An added paragraph.", "An added paragraph.", 1},
++        {"new section", "## Section 2\n\nAn added section.", "An added section.", 2}
++      ]
++
++      for {label, content, probe, section_count} <- additions do
++        markdown = insert_before_stamp(markdown, "\n" <> content <> "\n\n")
++
++        {notebook, %{warnings: messages, stamp_verified?: stamp_verified?}} =
++          Import.notebook_from_livemd(markdown)
++
++        assert stamp_verified? == false,
++               "expected the stamp to be unverified with an added #{label}"
++
++        assert notebook.hub_secret_names == [],
++               "expected no hub secret names with an added #{label}"
++
++        # All the content, including the added one, is still imported
++
++        assert length(notebook.sections) == section_count, "expected #{label} to be imported"
++
++        sources = for({cell, _section} <- Notebook.cells_with_section(notebook), do: cell.source)
++
++        assert Enum.any?(sources, &(&1 == ~s|IO.puts("hey")|)),
++               "expected the original cell to be imported with an added #{label}"
++
++        assert Enum.any?(sources, &(&1 =~ probe)), "expected the added #{label} to be imported"
++
++        assert [message] = messages, "expected a single warning with an added #{label}"
++
++        assert message ==
++                 "this notebook can only access environment variables defined in this machine " <>
++                   "(the notebook was either authored in another machine or changed outside of Livebook)"
++      end
++    end
++
++    test "does not verify the stamp when content is added between the signed content and the stamp using offline hub" do
++      markdown = """
++      <!-- livebook:{"hub_id":"team-org-number-3079"} -->
++
++      # My Notebook
++
++      ## Section 1
++
++      ```elixir
++      IO.puts("hey")
++      ```
++
++      <!-- livebook:{"offset":111,"stamp":{"token":"XCP.PgQjafbthVPSi0vQHsWBVoxWjs2V-IWPR4ADSbNGEuePE0uneqtT1rDJHKkJs9W__Q5cflYclSPEyIQwkGWw6IKHlLsy56PBDH2CiHvvy5GfVEpq0vA","token_signature":"KPp0SdwSfEFubAml93UnBH06Yvd4OKULmtF4FmxZ_iE9qR_o2OwCiMQH_MX7A6yTiXeKCrwlZEV-8m6AhX-t6FXc177m8RL5FmXVqrRZw57V7FuxrGacZjYDCTwpGhBQmIAynhfDt6nVmeQyof8bsiW3sskii9171Fa_XFAoSqJqC1J_o2MFRk16o607N-xwTadGsCVyYSl4FUhmEXraOr0krIEe8bdSQOcpXxaDmRJNAUAJkJd3LRJDt8ZkwgmMm4UJopWozQIk2fZGfSO-cepEHoy9HlrgBGWuNL7_J6z7nLxB4p_vF_mOX7fMhIOfzVRxqmzUmzlXZkEPcKhhgQ","version":1}} -->
++      """
++
++      # Sanity check: the notebook as signed verifies
++      {%Notebook{teams_enabled: true}, %{warnings: [], stamp_verified?: true}} =
++        Import.notebook_from_livemd(markdown)
++
++      markdown = insert_before_stamp(markdown, "\n```elixir\nIO.puts(\"added\")\n```\n\n")
++
++      {notebook, %{warnings: messages, stamp_verified?: false}} =
++        Import.notebook_from_livemd(markdown)
++
++      assert notebook.hub_secret_names == []
++      assert notebook.teams_enabled == false
++      assert ["invalid notebook stamp" <> _] = messages
++    end
++
+     test "restores hub secret names from notebook stamp using offline hub" do
+       markdown = """
+       <!-- livebook:{"hub_id":"team-org-number-3079"} -->
+@@ -1403,4 +1534,28 @@ defmodule Livebook.LiveMarkdown.ImportTest do
+       assert notebook.quarantine_file_entry_names == MapSet.new(["document1.pdf"])
+     end
+   end
++
++  # Renders a notebook with a stamp, the same way Livebook does
++  defp signed_notebook_markdown(name \\ "My Notebook") do
++    %{
++      Notebook.new()
++      | name: name,
++        sections: [
++          %{
++            Notebook.Section.new()
++            | name: "Section 1",
++              cells: [%{Notebook.Cell.new(:code) | source: ~s|IO.puts("hey")|}]
++          }
++        ],
++        hub_secret_names: ["DB_PASSWORD"]
++    }
++    |> Livebook.LiveMarkdown.Export.notebook_to_livemd()
++    |> elem(0)
++  end
++
++  # Inserts the given content between the signed content and the stamp
++  defp insert_before_stamp(markdown, content) do
++    [source, stamp] = String.split(markdown, "\n<!-- livebook:", parts: 2)
++    source <> content <> "<!-- livebook:" <> stamp
++  end
+ end

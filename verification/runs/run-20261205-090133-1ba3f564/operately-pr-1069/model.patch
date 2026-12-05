@@ -1,0 +1,293 @@
+diff --git a/lib/operately/operations/project_check_in.ex b/lib/operately/operations/project_check_in.ex
+index 0e5259d..4e7b4d5 100644
+--- a/lib/operately/operations/project_check_in.ex
++++ b/lib/operately/operations/project_check_in.ex
+@@ -12,13 +12,13 @@ defmodule Operately.Operations.ProjectCheckIn do
+       DateTime.utc_now()
+     )
+ 
++    subscribers = build_subscriptions(author, attrs)
++
+     Multi.new()
+     |> Multi.insert(:subscription_list, SubscriptionList.changeset(%{
+       send_to_everyone: attrs.send_notifications_to_everyone,
+     }))
+-    |> insert_author_subscription(author.id)
+-    |> insert_subscriptions(attrs.subscriber_ids)
+-    |> insert_mentioned_subscriptions(attrs.description)
++    |> insert_subscriptions(subscribers)
+     |> Multi.insert(:check_in, fn changes ->
+       CheckIn.changeset(%{
+         author_id: author.id,
+@@ -59,46 +59,52 @@ defmodule Operately.Operations.ProjectCheckIn do
+     end
+   end
+ 
+-  defp insert_author_subscription(multi, author_id) do
+-    Multi.insert(multi, :author_subscription, fn changes ->
+-      Subscription.changeset(%{
+-        subscription_list_id: changes.subscription_list.id,
+-        person_id: author_id,
+-        type: :invited,
+-      })
+-    end)
+-  end
++  # Returns one entry per distinct person that should be subscribed to this
++  # check-in. The author and everyone that was explicitly selected are marked
++  # as :invited, people that were only mentioned in the description are marked
++  # as :mentioned. Being invited always wins over being mentioned, so a person
++  # never ends up with more than one subscription.
++  defp build_subscriptions(author, attrs) do
++    invited =
++      [author.id | selected_subscriber_ids(attrs)]
++      |> Enum.map(&decode_person_id/1)
++      |> Enum.reject(&is_nil/1)
++      |> Enum.uniq()
+ 
+-  defp insert_subscriptions(multi, nil), do: multi
+-  defp insert_subscriptions(multi, subscriber_ids) do
+-    Enum.reduce(subscriber_ids, multi, fn id, multi ->
+-      name = "subscription_" <> id
++    mentioned =
++      attrs.description
++      |> Operately.RichContent.find_mentioned_ids()
++      |> Enum.map(&decode_person_id/1)
++      |> Enum.reject(&is_nil/1)
++      |> Enum.uniq()
+ 
+-      Multi.insert(multi, name, fn changes ->
+-        Subscription.changeset(%{
+-          subscription_list_id: changes.subscription_list.id,
+-          person_id: id,
+-          type: :invited,
+-        })
+-      end)
++    (invited ++ mentioned)
++    |> Enum.uniq()
++    |> Enum.map(fn id ->
++      %{person_id: id, type: if(id in invited, do: :invited, else: :mentioned)}
+     end)
+   end
+ 
+-  defp insert_mentioned_subscriptions(multi, description) do
+-    {:ok, ids} =
+-      description
+-      |> Operately.RichContent.find_mentioned_ids()
+-      |> Enum.uniq()
+-      |> OperatelyWeb.Api.Helpers.decode_id()
++  defp selected_subscriber_ids(%{subscriber_ids: ids}) when is_list(ids), do: ids
++  defp selected_subscriber_ids(_attrs), do: []
+ 
+-    Enum.reduce(ids, multi, fn id, multi ->
+-      name = "mentioned_subscription_" <> id
++  # People can be referenced by uuid, by short id or by short id with comments,
++  # so everything is decoded into a uuid before being compared. Ids that cannot
++  # be decoded are ignored, they don't point to a person in the system.
++  defp decode_person_id(id) do
++    case OperatelyWeb.Api.Helpers.decode_id(id) do
++      {:ok, decoded} -> decoded
++      _ -> nil
++    end
++  end
+ 
+-      Multi.insert(multi, name, fn changes ->
++  defp insert_subscriptions(multi, subscribers) do
++    Enum.reduce(subscribers, multi, fn subscriber, multi ->
++      Multi.insert(multi, "subscription_#{subscriber.person_id}", fn changes ->
+         Subscription.changeset(%{
+           subscription_list_id: changes.subscription_list.id,
+-          person_id: id,
+-          type: :mentioned,
++          person_id: subscriber.person_id,
++          type: subscriber.type,
+         })
+       end)
+     end)
+diff --git a/test/operately_web/api/mutations/post_project_check_in_test.exs b/test/operately_web/api/mutations/post_project_check_in_test.exs
+index 70db716..e4e6f15 100644
+--- a/test/operately_web/api/mutations/post_project_check_in_test.exs
++++ b/test/operately_web/api/mutations/post_project_check_in_test.exs
+@@ -138,6 +138,155 @@ defmodule OperatelyWeb.Api.Mutations.PostProjectCheckInTest do
+         assert Enum.filter(subscriptions, &(&1.person_id == p.id))
+       end)
+     end
++
++    test "creates only one subscription when the same person is selected more than once", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      person = person_fixture(%{company_id: ctx.company.id})
++      id = Paths.person_id(person)
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: RichText.rich_text("Description", :as_string),
++        send_notifications_to_everyone: false,
++        subscriber_ids: [id, id],
++      })
++
++      {:ok, id} = OperatelyWeb.Api.Helpers.decode_id(res.check_in.id)
++
++      list = Notifications.get_subscription_list!(parent_id: id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 2
++      assert subscriptions_for(subscriptions, person.id) == [:invited]
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++    end
++
++    test "creates only one subscription when the author mentions themselves", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      person = person_fixture(%{company_id: ctx.company.id})
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: Jason.encode!(mentioned_ids([Paths.person_id(ctx.person), Paths.person_id(person)])),
++        send_notifications_to_everyone: false,
++        subscriber_ids: [],
++      })
++
++      {:ok, id} = OperatelyWeb.Api.Helpers.decode_id(res.check_in.id)
++
++      list = Notifications.get_subscription_list!(parent_id: id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 2
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++      assert subscriptions_for(subscriptions, person.id) == [:mentioned]
++    end
++
++    test "creates only one subscription when a person is mentioned more than once, using different id forms", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      person = person_fixture(%{company_id: ctx.company.id})
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: Jason.encode!(mentioned_ids([Paths.person_id(person), person.id, Paths.person_id(person)])),
++        send_notifications_to_everyone: false,
++        subscriber_ids: [],
++      })
++
++      {:ok, id} = OperatelyWeb.Api.Helpers.decode_id(res.check_in.id)
++
++      list = Notifications.get_subscription_list!(parent_id: id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 2
++      assert subscriptions_for(subscriptions, person.id) == [:mentioned]
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++    end
++
++    test "keeps invited status when a selected person is also mentioned", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      selected = person_fixture(%{company_id: ctx.company.id})
++      mentioned = person_fixture(%{company_id: ctx.company.id})
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: Jason.encode!(mentioned_ids([Paths.person_id(selected), Paths.person_id(mentioned)])),
++        send_notifications_to_everyone: false,
++        subscriber_ids: [Paths.person_id(selected)],
++      })
++
++      {:ok, id} = OperatelyWeb.Api.Helpers.decode_id(res.check_in.id)
++
++      list = Notifications.get_subscription_list!(parent_id: id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 3
++      assert subscriptions_for(subscriptions, selected.id) == [:invited]
++      assert subscriptions_for(subscriptions, mentioned.id) == [:mentioned]
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++    end
++
++    test "creates one subscription per distinct person among selected and mentioned people", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      selected = Enum.map(1..2, fn _ -> person_fixture(%{company_id: ctx.company.id}) end)
++      mentioned = Enum.map(1..2, fn _ -> person_fixture(%{company_id: ctx.company.id}) end)
++      overlap = person_fixture(%{company_id: ctx.company.id})
++
++      selected_ids = Enum.map(selected ++ [overlap, overlap], &Paths.person_id/1)
++      mentioned_ids = Enum.map(mentioned ++ [overlap, ctx.person], &Paths.person_id/1)
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: Jason.encode!(mentioned_ids(mentioned_ids)),
++        send_notifications_to_everyone: false,
++        subscriber_ids: selected_ids,
++      })
++
++      {:ok, id} = OperatelyWeb.Api.Helpers.decode_id(res.check_in.id)
++
++      list = Notifications.get_subscription_list!(parent_id: id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 6
++
++      Enum.each(selected ++ [overlap], fn p ->
++        assert subscriptions_for(subscriptions, p.id) == [:invited]
++      end)
++
++      Enum.each(mentioned, fn p ->
++        assert subscriptions_for(subscriptions, p.id) == [:mentioned]
++      end)
++
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++    end
++
++    test "creates project check-in without an explicit list of recipients", ctx do
++      project = project_fixture(%{company_id: ctx.company.id, creator_id: ctx.person.id, group_id: ctx.company.company_space_id})
++      person = person_fixture(%{company_id: ctx.company.id})
++
++      assert Repo.all(from(p in CheckIn)) == []
++
++      assert {200, res} = mutation(ctx.conn, :post_project_check_in, %{
++        project_id: Paths.project_id(project),
++        status: "on_track",
++        description: Jason.encode!(mentioned_ids([Paths.person_id(person)])),
++      })
++
++      check_in = Repo.one!(from(p in CheckIn))
++      assert res.check_in == Serializer.serialize(check_in, level: :essential)
++
++      list = Notifications.get_subscription_list!(parent_id: check_in.id)
++      subscriptions = Notifications.list_subscriptions(list)
++
++      assert length(subscriptions) == 2
++      assert subscriptions_for(subscriptions, person.id) == [:mentioned]
++      assert subscriptions_for(subscriptions, ctx.person.id) == [:invited]
++    end
+   end
+ 
+   #
+@@ -176,6 +325,27 @@ defmodule OperatelyWeb.Api.Mutations.PostProjectCheckInTest do
+     project
+   end
+ 
++  defp subscriptions_for(subscriptions, person_id) do
++    subscriptions
++    |> Enum.filter(&(&1.person_id == person_id))
++    |> Enum.map(& &1.type)
++  end
++
++  defp mentioned_ids(ids) do
++    %{
++      "type" => "doc",
++      "content" => Enum.map(ids, fn id ->
++        %{
++          "type" => "paragraph",
++          "content" => [
++            %{"type" => "mention", "attrs" => %{"id" => id, "label" => "mentioned"}},
++            %{"type" => "text", "text" => " "}
++          ]
++        }
++      end)
++    }
++  end
++
+   defp mentioned_people(people) do
+     mentions = Enum.map(people, fn p ->
+       %{

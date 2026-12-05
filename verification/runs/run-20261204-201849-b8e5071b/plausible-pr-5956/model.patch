@@ -1,0 +1,280 @@
+diff --git a/lib/plausible/application.ex b/lib/plausible/application.ex
+index 2bae31a..e11a009 100644
+--- a/lib/plausible/application.ex
++++ b/lib/plausible/application.ex
+@@ -164,7 +164,11 @@ defmodule Plausible.Application do
+           adapter_opts: [
+             n_lock_partitions: 1,
+             ttl_check_interval: false,
+-            ets_options: [:bag, read_concurrency: true]
++            # :TRICKY: exactly one script is stored per tracker script configuration
++            # id, so this has to be a `:set` table. With a `:bag`, cache updates and
++            # refreshes would append entries instead of replacing them, and lookups
++            # would return a list of scripts instead of a single one.
++            ets_options: [read_concurrency: true]
+           ],
+           warmers: [
+             refresh_all:
+diff --git a/test/plausible_web/plugs/tracker_plug_cache_test.exs b/test/plausible_web/plugs/tracker_plug_cache_test.exs
+new file mode 100644
+index 0000000..f4b0a48
+--- /dev/null
++++ b/test/plausible_web/plugs/tracker_plug_cache_test.exs
+@@ -0,0 +1,194 @@
++defmodule PlausibleWeb.TrackerPlugCacheTest do
++  @moduledoc """
++  Covers dedicated tracker scripts (`/js/<tracker script configuration id>.js`)
++  served with the application cache enabled, just like in a running Community
++  Edition instance.
++
++  `Plausible.Application` starts `:tracker_script_cache` for us - these tests use
++  that very process, with `Plausible.Cache.enabled?/0` patched to `true`, so that
++  lookups go through `Plausible.Cache.Adapter` instead of falling back to direct
++  database lookups (which is what `Plausible.Cache` does when the cache is
++  disabled, as in the rest of the test suite).
++  """
++  use PlausibleWeb.ConnCase, async: false
++
++  alias PlausibleWeb.Tracker
++  alias PlausibleWeb.TrackerScriptCache
++
++  setup_patch_env(Plausible.Cache, enabled: true)
++
++  @base_config %{
++    installation_type: :manual,
++    track_404_pages: true,
++    hash_based_routing: true,
++    file_downloads: false,
++    outbound_links: false,
++    pageview_props: false,
++    tagged_events: true,
++    revenue_tracking: false,
++    form_submissions: false
++  }
++
++  describe "dedicated tracker scripts with the app cache enabled" do
++    test "served after the configuration is created, and kept up to date on every update",
++         %{conn: conn} do
++      site = new_site(domain: "script-updates.example.com")
++      other_site = new_site(domain: "other-site-not-touched.example.com")
++
++      config = create_configuration(site, @base_config)
++      other_config = create_configuration(other_site, @base_config)
++
++      # a site whose configuration is never changed keeps serving its own script
++      other_script = serve_script(conn, other_config.id, other_site.domain)
++
++      script = serve_script(conn, config.id, site.domain)
++      assert script =~ ~r/^!function\(\)\{var/
++
++      # turning things on
++      config = update_configuration(site, %{file_downloads: true, outbound_links: true})
++
++      assert serve_script(conn, config.id, site.domain, %{
++               "fileDownloads" => true,
++               "outboundLinks" => true
++             }) != script
++
++      # ...and back off
++      config = update_configuration(site, %{file_downloads: false, outbound_links: false})
++
++      assert serve_script(conn, config.id, site.domain, %{
++               "fileDownloads" => false,
++               "outboundLinks" => false
++             }) == script
++
++      # once more: repeated changes back and forth must not break serving
++      config = update_configuration(site, %{file_downloads: true, outbound_links: false})
++
++      script =
++        serve_script(conn, config.id, site.domain, %{
++          "fileDownloads" => true,
++          "outboundLinks" => false
++        })
++
++      assert serve_script(conn, config.id, site.domain, %{
++               "fileDownloads" => true,
++               "outboundLinks" => false
++             }) == script
++
++      # the other site is left alone
++      assert serve_script(conn, other_config.id, other_site.domain) == other_script
++    end
++
++    test "cache refresh keeps scripts up to date, also when the configuration was changed
++      outside of this node" do
++      conn = build_conn()
++
++      site = new_site(domain: "refreshed-script.example.com")
++      config = create_configuration(site, @base_config)
++
++      serve_script(conn, config.id, site.domain)
++
++      # e.g. changed by another node, or directly in the database
++      change_configuration(config, %{file_downloads: true, outbound_links: true})
++
++      # the script stays as it was until the cache is refreshed
++      serve_script(conn, config.id, site.domain, %{"fileDownloads" => false})
++
++      assert :ok = TrackerScriptCache.refresh_updated_recently([])
++
++      serve_script(conn, config.id, site.domain, %{
++        "fileDownloads" => true,
++        "outboundLinks" => true
++      })
++
++      # repeated refreshes keep every script fresh, and keep serving it
++      for {downloads, links} <- [{false, true}, {true, false}, {false, false}, {true, true}] do
++        change_configuration(config, %{file_downloads: downloads, outbound_links: links})
++
++        assert :ok = TrackerScriptCache.refresh_updated_recently([])
++
++        serve_script(conn, config.id, site.domain, %{
++          "fileDownloads" => downloads,
++          "outboundLinks" => links
++        })
++      end
++
++      assert :ok = TrackerScriptCache.refresh_all([])
++
++      script =
++        serve_script(conn, config.id, site.domain, %{
++          "fileDownloads" => true,
++          "outboundLinks" => true
++        })
++
++      assert :ok = TrackerScriptCache.refresh_all([])
++      assert serve_script(conn, config.id, site.domain) == script
++    end
++
++    test "returns 404 for an unknown tracker script id", %{conn: conn} do
++      assert conn
++             |> get("/js/pa-this-does-not-exist.js")
++             |> response(404)
++    end
++  end
++
++  # Cache puts happen asynchronously (broadcast) and on refreshes, so the script
++  # is requested repeatedly until it looks as expected, or the retries run out.
++  defp serve_script(conn, id, domain, flags \\ %{}) do
++    response =
++      eventually(fn ->
++        conn = get(conn, "/js/#{id}.js")
++
++        ready? =
++          conn.state == :sent and conn.status == 200 and
++            String.contains?(conn.resp_body, "domain:\"#{domain}\"") and
++            Enum.all?(flags, fn {flag, enabled?} ->
++              script_flag(conn.resp_body, flag) == enabled?
++            end)
++
++        {ready?, conn}
++      end)
++
++    assert %Plug.Conn{status: 200} = response,
++           "expected a fresh #{id}.js with status 200, got #{inspect(response && response.status)}"
++
++    assert get_resp_header(response, "content-type") == ["application/javascript"]
++
++    body = response.resp_body
++    assert body =~ "domain:\"#{domain}\""
++
++    for {flag, enabled?} <- flags do
++      assert script_flag(body, flag) == enabled?,
++             "expected #{flag} to be #{enabled?} in the script served for #{id}.js"
++    end
++
++    body
++  end
++
++  # Enabled options are inlined in the script as `option:!0`, disabled ones omitted
++  defp script_flag(script, flag), do: String.contains?(script, "#{flag}:!0")
++
++  defp create_configuration(site, config) do
++    Tracker.update_script_configuration!(site, Map.put(config, :site_id, site.id), :installation)
++  end
++
++  defp update_configuration(site, update) do
++    params =
++      @base_config
++      |> Map.take([:installation_type])
++      |> Map.merge(update)
++      |> Map.put(:site_id, site.id)
++
++    Tracker.update_script_configuration!(site, params, :installation)
++  end
++
++  # Simulates a change made by something other than PlausibleWeb.Tracker,
++  # e.g. another node in the cluster.
++  defp change_configuration(config, update) do
++    config
++    |> Plausible.Repo.reload!()
++    |> Ecto.Changeset.change(
++      Map.put(update, :updated_at, NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second))
++    )
++    |> Plausible.Repo.update!()
++  end
++end
+diff --git a/test/plausible_web/plugs/tracker_plug_test.exs b/test/plausible_web/plugs/tracker_plug_test.exs
+index 488b5b2..9ec5cbb 100644
+--- a/test/plausible_web/plugs/tracker_plug_test.exs
++++ b/test/plausible_web/plugs/tracker_plug_test.exs
+@@ -71,6 +71,58 @@ defmodule PlausibleWeb.TrackerPlugTest do
+       |> get("/js/pa-a14125a2-000-000-0000-000000000000.js")
+       |> response(404)
+     end
++
++    test "a single script is kept in the cache for each configuration id, and replaced on update",
++         %{conn: conn} do
++      # In a running instance these scripts are served from `:tracker_script_cache`,
++      # which `Plausible.Application` starts. Exactly one script must be kept under
++      # each configuration id, however it happens to be written there.
++      site = new_site()
++
++      config =
++        Tracker.update_script_configuration!(
++          site,
++          Map.put(@example_config, :site_id, site.id),
++          :installation
++        )
++
++      # writes to the cache are broadcast asynchronously
++      assert eventually(fn ->
++               {is_binary(Plausible.Cache.Adapter.get(:tracker_script_cache, config.id)), :ok}
++             end)
++
++      for {downloads, links} <- [{true, true}, {false, false}, {true, false}] do
++        Tracker.update_script_configuration!(
++          site,
++          %{
++            installation_type: :manual,
++            site_id: site.id,
++            file_downloads: downloads,
++            outbound_links: links
++          },
++          :installation
++        )
++
++        cached =
++          eventually(fn ->
++            cached = Plausible.Cache.Adapter.get(:tracker_script_cache, config.id)
++
++            ready? =
++              is_binary(cached) and
++                String.contains?(cached, "fileDownloads:!0") == downloads and
++                String.contains?(cached, "outboundLinks:!0") == links
++
++            {ready?, cached}
++          end)
++
++        assert is_binary(cached),
++               "expected exactly one script cached for #{config.id}, got #{inspect(cached)}"
++
++        assert cached =~ "domain:\"#{site.domain}\""
++
++        assert conn |> get("/js/#{config.id}.js") |> response(200) == cached
++      end
++    end
+   end
+ 
+   describe "legacy variants" do

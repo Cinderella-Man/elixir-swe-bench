@@ -1,0 +1,299 @@
+diff --git a/lib/livebook/runtime/evaluator.ex b/lib/livebook/runtime/evaluator.ex
+index 2343b84..d03957a 100644
+--- a/lib/livebook/runtime/evaluator.ex
++++ b/lib/livebook/runtime/evaluator.ex
+@@ -348,6 +348,21 @@ defmodule Livebook.Runtime.Evaluator do
+     %{id: random_long_id(), binding: [], env: env, pdict: %{}}
+   end
+ 
++  # Builds an empty context which keeps the imports and the process
++  # dictionary of the given context. The remaining env fields are
++  # diffed between evaluations, so we start them over.
++  defp empty_context(prev_context) do
++    empty = initial_context()
++
++    env = %{
++      empty.env
++      | functions: prev_context.env.functions,
++        macros: prev_context.env.macros
++    }
++
++    %{empty | binding: [], env: env, pdict: prev_context.pdict}
++  end
++
+   defp handle_cast({:evaluate_code, language, code, ref, parent_refs, opts}, state) do
+     do_evaluate_code(language, code, ref, parent_refs, opts, state)
+   end
+@@ -468,8 +483,13 @@ defmodule Livebook.Runtime.Evaluator do
+           identifiers_used = :unknown
+           identifiers_defined = %{}
+           identifier_definitions = []
+-          # Empty context
+-          new_context = initial_context()
++
++          # We store an empty context, so that none of the changes
++          # made by the failed evaluation are taken over by the
++          # subsequent ones. However, we keep the imports and the
++          # process dictionary as they were before the evaluation,
++          # as those are not diffed between evaluations.
++          new_context = empty_context(context)
+           {new_context, result, identifiers_used, identifiers_defined, identifier_definitions}
+       end
+ 
+diff --git a/test/livebook/runtime/evaluator_test.exs b/test/livebook/runtime/evaluator_test.exs
+index 6d2fe89..1160275 100644
+--- a/test/livebook/runtime/evaluator_test.exs
++++ b/test/livebook/runtime/evaluator_test.exs
+@@ -1193,6 +1193,252 @@ defmodule Livebook.Runtime.EvaluatorTest do
+     end
+   end
+ 
++  describe "failed evaluation" do
++    defp evaluate(evaluator, code, ref, parent_refs) do
++      Evaluator.evaluate_code(evaluator, :elixir, code, ref, parent_refs)
++      assert_receive {:runtime_evaluation_response, ^ref, output, metadata}
++      {output, metadata}
++    end
++
++    defp imported_modules(imports), do: Enum.map(imports, &elem(&1, 0))
++
++    test "later evaluations do not see the changes made by the failed evaluation",
++         %{evaluator: evaluator} do
++      successful_code = """
++      x = 1
++
++      alias MapSet, as: MS
++
++      require Map
++
++      import Integer, only: [is_odd: 1, to_string: 2]
++
++      Process.put(:x, 1)
++      Process.put(:y, 1)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedEvaluation.KeptModule do
++      end
++      """
++
++      evaluate(evaluator, successful_code, :code_1, [])
++
++      failed_code = """
++      y = 2
++
++      alias String, as: S
++
++      require Inspect
++
++      import Exception
++
++      import Integer, only: [is_even: 1]
++
++      Process.put(:x, 2)
++      Process.delete(:y)
++      Process.put(:z, 3)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedEvaluation.LeakedModule do
++      end
++
++      raise "failed"
++      """
++
++      {output, metadata} = evaluate(evaluator, failed_code, :code_2, [:code_1])
++
++      assert metadata.errored
++      assert output.type == :error
++
++      later_code = """
++      checks = [
++        Process.get(:x) == 1,
++        Process.get(:y) == 1,
++        Process.get(:z) == nil
++      ]
++
++      if Enum.all?(checks, & &1), do: x + 1
++      """
++
++      {output, metadata} = evaluate(evaluator, later_code, :code_3, [:code_2, :code_1])
++
++      refute metadata.errored
++      # The process dictionary changes made by the failed evaluation are rolled back
++      assert output == terminal_text(ansi_number(2))
++
++      imports_code = """
++      checks = [
++        is_odd(3),
++        Enum.empty?(MS.new()),
++        Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.FailedEvaluation.KeptModule),
++        not Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.FailedEvaluation.LeakedModule)
++      ]
++
++      if Enum.all?(checks, & &1), do: x + 1
++      """
++
++      {output, metadata} = evaluate(evaluator, imports_code, :code_4, [:code_2, :code_1])
++
++      # The imports, aliases and modules from the earlier evaluation are
++      # available, the failed one defines no module
++      refute metadata.errored
++      assert output == terminal_text(ansi_number(2))
++
++      # The failed evaluation contributes nothing to the context
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2, :code_1])
++      successful_context = Evaluator.get_evaluation_context(evaluator, [:code_1])
++
++      assert context.binding == successful_context.binding
++      assert context.binding == [x: 1]
++
++      assert Enum.sort(context.env.aliases) == Enum.sort(successful_context.env.aliases)
++      assert context.env.aliases == [{MS, MapSet}]
++
++      assert Enum.sort(context.env.requires) == Enum.sort(successful_context.env.requires)
++      assert Map in context.env.requires
++      refute Inspect in context.env.requires
++
++      assert context.env.versioned_vars == successful_context.env.versioned_vars
++      assert context.env.versioned_vars == %{{:x, nil} => 0}
++
++      assert context.env.context_modules == successful_context.env.context_modules
++
++      assert context.env.context_modules == [
++               Livebook.Runtime.EvaluatorTest.FailedEvaluation.KeptModule
++             ]
++
++      assert context.env.functions == successful_context.env.functions
++      assert Kernel in imported_modules(context.env.functions)
++      assert {Integer, [to_string: 2]} in context.env.functions
++      refute Exception in imported_modules(context.env.functions)
++
++      assert context.env.macros == successful_context.env.macros
++      assert {Integer, [is_odd: 1]} in context.env.macros
++      refute {Integer, [is_even: 1]} in context.env.macros
++
++      assert context.pdict == successful_context.pdict
++      assert context.pdict == %{x: 1, y: 1}
++
++      refute Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.FailedEvaluation.LeakedModule)
++    end
++
++    test "the failed evaluation itself has an empty context",
++         %{evaluator: evaluator} do
++      successful_code = """
++      x = 1
++
++      alias MapSet, as: MS
++
++      require Map
++
++      import Integer, only: [is_odd: 1, to_string: 2]
++
++      Process.put(:x, 1)
++      Process.put(:y, 1)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedEvaluation.EmptyOtherModule do
++      end
++      """
++
++      evaluate(evaluator, successful_code, :code_1, [])
++
++      failed_code = """
++      y = 2
++
++      alias String, as: S
++
++      require Inspect
++
++      import Exception
++
++      Process.put(:x, 2)
++      Process.delete(:y)
++      Process.put(:z, 3)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedEvaluation.EmptyModule do
++      end
++
++      raise "failed"
++      """
++
++      {_output, metadata} = evaluate(evaluator, failed_code, :code_2, [:code_1])
++
++      assert metadata.errored
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2])
++      successful_context = Evaluator.get_evaluation_context(evaluator, [:code_1])
++
++      # The changes made by the failed evaluation are not recorded
++
++      assert context.binding == []
++      assert context.env.aliases == []
++      assert context.env.versioned_vars == %{}
++      assert context.env.context_modules == []
++
++      # Requires are diffed, so neither the ones added by the failed
++      # evaluation nor by the earlier ones are recorded
++
++      assert context.env.requires == Evaluator.get_evaluation_context(evaluator, []).env.requires
++      refute Map in context.env.requires
++      refute Inspect in context.env.requires
++
++      # However, imports and process dictionary are not diffed, so they
++      # are the ones in effect before the failed evaluation
++
++      assert context.env.functions == successful_context.env.functions
++      assert {Integer, [to_string: 2]} in context.env.functions
++      assert {Integer, [is_odd: 1]} in context.env.macros
++      refute Exception in imported_modules(context.env.functions)
++
++      assert context.env.macros == successful_context.env.macros
++
++      assert context.pdict == %{x: 1, y: 1}
++
++      # A later evaluation with just the failed one as parent still
++      # sees the imports and process dictionary of the earlier cells
++
++      later_code =
++        "if is_odd(3) and Process.get(:x) == 1 and Process.get(:y) == 1 and Process.get(:z) == nil, do: 1, else: 0"
++
++      {output, metadata} = evaluate(evaluator, later_code, :code_3, [:code_2])
++
++      refute metadata.errored
++      assert output == terminal_text(ansi_number(1))
++    end
++
++    test "imports from earlier evaluations are not lost when a later evaluation fails",
++         %{evaluator: evaluator} do
++      evaluate(
++        evaluator,
++        """
++        import ExUnit.Assertions
++
++        x = 1
++        """,
++        :code_1,
++        []
++      )
++
++      {_output, metadata} = evaluate(evaluator, "assert false", :code_2, [:code_1])
++
++      assert metadata.errored
++
++      {output, metadata} =
++        evaluate(
++          evaluator,
++          """
++          assert x == 1
++
++          42
++          """,
++          :code_3,
++          [:code_2, :code_1]
++        )
++
++      refute metadata.errored
++      assert output == terminal_text(ansi_number(42))
++    end
++  end
++
+   describe "forget_evaluation/2" do
+     test "invalidates the given reference", %{evaluator: evaluator} do
+       Evaluator.evaluate_code(evaluator, :elixir, "x = 1", :code_1, [])

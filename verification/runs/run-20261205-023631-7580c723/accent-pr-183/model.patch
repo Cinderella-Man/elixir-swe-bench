@@ -1,0 +1,946 @@
+diff --git a/lib/accent/versions/version_matcher.ex b/lib/accent/versions/version_matcher.ex
+new file mode 100644
+index 0000000..54d607a
+--- /dev/null
++++ b/lib/accent/versions/version_matcher.ex
+@@ -0,0 +1,259 @@
++defmodule Accent.Versions.VersionMatcher do
++  @moduledoc """
++  Resolve the version targeted by the `version` param of a request.
++
++  The param can either be the exact tag of a version (`master`, `1.2.0`,
++  `v1.2.0`…) or a semantic version requirement (`~> 1.2`, `>= 1.0.0 < 2.0.0`,
++  `1.x`…).
++
++  An exact tag always takes precedence over the requirements. When the param is
++  a requirement, the highest compatible version of the project is selected -
++  whatever order the versions were created in. Tags that are not versions
++  (`latest`, `master`…) are ignored and a leading `v` is accepted (`v1.2.0`).
++  """
++
++  import Ecto.Query, only: [from: 2]
++
++  alias Accent.{Project, Repo}
++  alias Accent.Scopes.Version, as: VersionScope
++  alias Accent.Version, as: ProjectVersion
++
++  @tag_regex ~r/^v?(?<major>\d+)(?:\.(?<minor>\d+))?(?:\.(?<patch>\d+))?(?<suffix>[-+][0-9A-Za-z.+-]+)?$/i
++  @partial_regex ~r/^v?(?<major>\d+|[xX*])(?:\.(?<minor>\d+|[xX*]))?(?:\.(?<patch>\d+|[xX*]))?(?<suffix>[-+][0-9A-Za-z.+-]+)?$/
++  @operators [{"~>", :pessimistic}, {"^", :caret}, {">=", :gte}, {"<=", :lte}, {"!=", :ne}, {"==", :eq}, {">", :gt}, {"<", :lt}, {"=", :eq}]
++
++  @type comparators :: [{atom(), Version.t()}]
++
++  @doc """
++  Find a version of a project targeted by an exact tag or a version requirement.
++
++  Returns `nil` when the project has no version matching the param.
++  """
++  @spec match(Project.t() | String.t(), String.t() | nil) :: ProjectVersion.t() | nil
++  def match(project, param)
++
++  def match(%Project{id: project_id}, param), do: match(project_id, param)
++
++  def match(project_id, param) when is_binary(project_id) and is_binary(param) do
++    exact_match(project_id, param) || requirement_match(project_id, param)
++  end
++
++  def match(_project, _param), do: nil
++
++  defp exact_match(project_id, tag) do
++    ProjectVersion
++    |> VersionScope.from_project(project_id)
++    |> VersionScope.from_tag(tag)
++    |> Repo.one()
++  end
++
++  defp requirement_match(project_id, param) do
++    case parse_requirement(param) do
++      {:ok, requirement} ->
++        ProjectVersion
++        |> VersionScope.from_project(project_id)
++        |> from(order_by: [asc: :tag])
++        |> Repo.all()
++        |> Enum.reduce(nil, &highest(&1, &2, requirement))
++
++      :error ->
++        nil
++    end
++  end
++
++  defp highest(candidate, best, requirement) do
++    cond do
++      not compatible?(candidate, requirement) -> best
++      is_nil(best) -> candidate
++      greater?(candidate, best) -> candidate
++      true -> best
++    end
++  end
++
++  defp compatible?(version, requirement) do
++    case parse_tag(version.tag) do
++      {:ok, parsed} -> Enum.any?(requirement, fn comparators -> Enum.all?(comparators, &match_comparator?(parsed, &1)) end)
++      :error -> false
++    end
++  end
++
++  defp greater?(left, right) do
++    with {:ok, left_version} <- parse_tag(left.tag),
++         {:ok, right_version} <- parse_tag(right.tag) do
++      Version.compare(left_version, right_version) == :gt
++    else
++      _ -> false
++    end
++  end
++
++  @doc false
++  @spec parse_tag(String.t()) :: {:ok, Version.t()} | :error
++  def parse_tag(tag) when is_binary(tag) do
++    case Regex.named_captures(@tag_regex, String.trim(tag)) do
++      %{"major" => major} = captures ->
++        version = "#{major}.#{fallback(captures["minor"], "0")}.#{fallback(captures["patch"], "0")}#{fallback(captures["suffix"], "")}"
++
++        Version.parse(version)
++
++      _ ->
++        :error
++    end
++  end
++
++  def parse_tag(_tag), do: :error
++
++  @doc false
++  @spec parse_requirement(String.t()) :: {:ok, [[comparators()]]} | :error
++  def parse_requirement(text) when is_binary(text) do
++    alternatives =
++      text
++      |> String.split("||")
++      |> Enum.map(&parse_alternative/1)
++      |> Enum.filter(&match?({:ok, [_ | _]}, &1))
++      |> Enum.map(&elem(&1, 1))
++
++    case alternatives do
++      [] -> :error
++      alternatives -> {:ok, alternatives}
++    end
++  end
++
++  def parse_requirement(_text), do: :error
++
++  defp parse_alternative(text) do
++    case tokenize(text) do
++      [] -> :error
++      tokens -> parse_tokens(tokens)
++    end
++  end
++
++  defp tokenize(text) do
++    text
++    |> String.replace(~r/\s+and\s+/, " ")
++    |> String.replace(",", " ")
++    |> String.replace(~r/(~>|>=|<=|!=|==|\^|=|<|>)\s+/, "\\1")
++    |> String.split(~r/\s+/, trim: true)
++  end
++
++  defp parse_tokens(tokens) do
++    Enum.reduce_while(tokens, {:ok, []}, fn token, {:ok, comparators} ->
++      case parse_comparator(token) do
++        {:ok, token_comparators} -> {:cont, {:ok, comparators ++ token_comparators}}
++        :error -> {:halt, :error}
++      end
++    end)
++  end
++
++  defp parse_comparator(token) do
++    {operator, version_text} = split_operator(token)
++
++    with {:ok, numbers, precision, suffix} <- parse_partial(version_text) do
++      build_comparators(operator, numbers, precision, suffix)
++    end
++  end
++
++  defp split_operator(token) do
++    case Enum.find(@operators, fn {pattern, _operator} -> String.starts_with?(token, pattern) end) do
++      {pattern, operator} -> {operator, operand(token, pattern)}
++      nil -> {:eq, token}
++    end
++  end
++
++  defp operand(token, pattern) do
++    token
++    |> String.slice(String.length(pattern)..-1)
++    |> String.trim_leading()
++  end
++
++  defp parse_partial(text) do
++    case Regex.named_captures(@partial_regex, String.trim(text)) do
++      %{"major" => major} = captures ->
++        parts = [major, fallback(captures["minor"], ""), fallback(captures["patch"], "")]
++        numbers = parts |> Enum.take_while(&(not wildcard?(&1))) |> Enum.map(&String.to_integer/1)
++        precision = length(numbers)
++        suffix = if precision == 3, do: fallback(captures["suffix"], ""), else: ""
++
++        {:ok, numbers, precision, suffix}
++
++      _ ->
++        :error
++    end
++  end
++
++  defp wildcard?(value) when value in [nil, "", "*", "x", "X"], do: true
++  defp wildcard?(_value), do: false
++
++  # `*` / `x` matches any version
++  defp build_comparators(_operator, [], _precision, _suffix), do: {:ok, [gte: Version.parse!("0.0.0")]}
++
++  # `1.2.3` matches the exact version
++  defp build_comparators(:eq, numbers, 3, suffix) do
++    with {:ok, version} <- version_from_parts(numbers, suffix), do: {:ok, [eq: version]}
++  end
++
++  # `1.2` and `1.x` match everything in their own range
++  defp build_comparators(:eq, numbers, _precision, _suffix) do
++    with {:ok, minimum} <- version_from_parts(numbers, ""),
++         {:ok, maximum} <- range_maximum(numbers) do
++      {:ok, [gte: minimum, lt: maximum]}
++    end
++  end
++
++  # `~> 1.2.3` -> `>= 1.2.3 < 1.3.0`, `~> 1.2` -> `>= 1.2.0 < 2.0.0`
++  defp build_comparators(:pessimistic, numbers, precision, suffix) do
++    with {:ok, minimum} <- version_from_parts(numbers, suffix),
++         {:ok, maximum} <- pessimistic_maximum(numbers, precision) do
++      {:ok, [gte: minimum, lt: maximum]}
++    end
++  end
++
++  # `^1.2.3` -> `>= 1.2.3 < 2.0.0`
++  defp build_comparators(:caret, numbers, precision, suffix) do
++    with {:ok, minimum} <- version_from_parts(numbers, suffix),
++         {:ok, maximum} <- caret_maximum(numbers, precision) do
++      {:ok, [gte: minimum, lt: maximum]}
++    end
++  end
++
++  # `>= 1.2.0`, `< 1.2.0`, `!= 1.2.0`…
++  defp build_comparators(operator, numbers, _precision, suffix) do
++    with {:ok, version} <- version_from_parts(numbers, suffix), do: {:ok, [{operator, version}]}
++  end
++
++  defp range_maximum([major, minor | _]), do: version(major, minor + 1, 0)
++  defp range_maximum([major | _]), do: version(major + 1, 0, 0)
++
++  defp pessimistic_maximum([major, minor | _], precision) when precision >= 3, do: version(major, minor + 1, 0)
++  defp pessimistic_maximum([major | _], _precision), do: version(major + 1, 0, 0)
++
++  defp caret_maximum([0, 0, patch | _], precision) when precision >= 3, do: version(0, 0, patch + 1)
++  defp caret_maximum([0, minor | _], precision) when precision >= 2, do: version(0, minor + 1, 0)
++  defp caret_maximum([major | _], _precision), do: version(major + 1, 0, 0)
++
++  defp padded(numbers), do: numbers ++ List.duplicate(0, max(3 - length(numbers), 0))
++
++  defp version_from_parts(numbers, suffix) do
++    [major, minor, patch | _] = padded(numbers)
++    version(major, minor, patch, suffix)
++  end
++
++  defp version(major, minor, patch), do: version(major, minor, patch, "")
++
++  defp version(major, minor, patch, suffix) do
++    case Version.parse("#{major}.#{minor}.#{patch}#{suffix}") do
++      {:ok, version} -> {:ok, version}
++      {:error, _reason} -> :error
++    end
++  end
++
++  defp match_comparator?(version, {:lt, target}), do: Version.compare(version, target) == :lt
++  defp match_comparator?(version, {:lte, target}), do: Version.compare(version, target) in [:lt, :eq]
++  defp match_comparator?(version, {:gt, target}), do: Version.compare(version, target) == :gt
++  defp match_comparator?(version, {:gte, target}), do: Version.compare(version, target) in [:gt, :eq]
++  defp match_comparator?(version, {:eq, target}), do: Version.compare(version, target) == :eq
++  defp match_comparator?(version, {:ne, target}), do: Version.compare(version, target) != :eq
++
++  defp fallback(nil, default), do: default
++  defp fallback("", default), do: default
++  defp fallback(value, _default), do: value
++end
+diff --git a/lib/web/controllers/export_controller.ex b/lib/web/controllers/export_controller.ex
+index 8ba2271..0dc0ed5 100644
+--- a/lib/web/controllers/export_controller.ex
++++ b/lib/web/controllers/export_controller.ex
+@@ -6,7 +6,7 @@ defmodule Accent.ExportController do
+   alias Accent.Scopes.Document, as: DocumentScope
+   alias Accent.Scopes.Revision, as: RevisionScope
+   alias Accent.Scopes.Translation, as: Scope
+-  alias Accent.Scopes.Version, as: VersionScope
++  alias Accent.Versions.VersionMatcher
+ 
+   alias Accent.{
+     Document,
+@@ -46,7 +46,9 @@ defmodule Accent.ExportController do
+   ### Optional params
+     - `order_by`
+     - `inline_render`
+-    - `version`
++    - `version` (a version tag like `master`/`v1.2.0`, or a semantic version
++      requirement like `~> 1.1` - the highest compatible version of the project
++      is used for requirements)
+ 
+   ### Response
+ 
+@@ -137,11 +139,7 @@ defmodule Accent.ExportController do
+   end
+ 
+   defp fetch_version(conn = %{params: %{"version" => version_param}, assigns: %{project: project}}, _) do
+-    Version
+-    |> VersionScope.from_project(project.id)
+-    |> VersionScope.from_tag(version_param)
+-    |> Repo.one()
+-    |> case do
++    case VersionMatcher.match(project, version_param) do
+       version = %Version{} ->
+         assign(conn, :version, version)
+ 
+diff --git a/lib/web/controllers/export_jipt_controller.ex b/lib/web/controllers/export_jipt_controller.ex
+index 175585b..1d53417 100644
+--- a/lib/web/controllers/export_jipt_controller.ex
++++ b/lib/web/controllers/export_jipt_controller.ex
+@@ -6,7 +6,7 @@ defmodule Accent.ExportJIPTController do
+   alias Accent.Scopes.Document, as: DocumentScope
+   alias Accent.Scopes.Revision, as: RevisionScope
+   alias Accent.Scopes.Translation, as: Scope
+-  alias Accent.Scopes.Version, as: VersionScope
++  alias Accent.Versions.VersionMatcher
+ 
+   alias Accent.{
+     Document,
+@@ -39,6 +39,9 @@ defmodule Accent.ExportJIPTController do
+     - `document_format`
+     - `document_path`
+ 
++  ### Optional params
++    - `version`
++
+   ### Response
+ 
+     #### Success
+@@ -46,6 +49,10 @@ defmodule Accent.ExportJIPTController do
+ 
+     #### Error
+     - `404` Unknown revision id.
++
++  The `version` param can be the tag of a version (`master`, `v1.2.0`) or a
++  semantic version requirement (`~> 1.1`) - in that case the highest compatible
++  version of the project is used.
+   """
+   def index(conn = %{query_params: %{"inline_render" => "true"}}, _) do
+     conn
+@@ -103,11 +110,7 @@ defmodule Accent.ExportJIPTController do
+   end
+ 
+   defp fetch_version(conn = %{params: %{"version" => version_param}, assigns: %{project: project}}, _) do
+-    Version
+-    |> VersionScope.from_project(project.id)
+-    |> VersionScope.from_tag(version_param)
+-    |> Repo.one()
+-    |> case do
++    case VersionMatcher.match(project, version_param) do
+       version = %Version{} ->
+         assign(conn, :version, version)
+ 
+diff --git a/lib/web/controllers/merge_controller.ex b/lib/web/controllers/merge_controller.ex
+index 6d5664d..987938f 100644
+--- a/lib/web/controllers/merge_controller.ex
++++ b/lib/web/controllers/merge_controller.ex
+@@ -31,6 +31,7 @@ defmodule Accent.MergeController do
+ 
+   ### Optional params
+     - `merge_type` (smart, force or passive), default: smart.
++    - `version` (tag of a version, or semantic version requirement like `~> 1.1`)
+ 
+   ### Response
+ 
+diff --git a/lib/web/controllers/peek_controller.ex b/lib/web/controllers/peek_controller.ex
+index 9d95515..8dfe395 100644
+--- a/lib/web/controllers/peek_controller.ex
++++ b/lib/web/controllers/peek_controller.ex
+@@ -32,6 +32,7 @@ defmodule Accent.PeekController do
+ 
+   ### Optional params
+     - `merge_type`
++    - `version` (tag of a version, or semantic version requirement like `~> 1.1`)
+ 
+   ### Response
+ 
+@@ -75,6 +76,7 @@ defmodule Accent.PeekController do
+   ### Optional params
+     - `merge_type`
+     - `sync_type`
++    - `version` (tag of a version, or semantic version requirement like `~> 1.1`)
+ 
+   ### Response
+ 
+diff --git a/lib/web/controllers/sync_controller.ex b/lib/web/controllers/sync_controller.ex
+index 9a5d5a4..1e48ced 100644
+--- a/lib/web/controllers/sync_controller.ex
++++ b/lib/web/controllers/sync_controller.ex
+@@ -30,6 +30,7 @@ defmodule Accent.SyncController do
+ 
+   ### Optional params
+     - `sync_type` (smart or passive), default: smart.
++    - `version` (tag of a version, or semantic version requirement like `~> 1.1`)
+ 
+   ### Response
+ 
+diff --git a/lib/web/plugs/movement_context_parser.ex b/lib/web/plugs/movement_context_parser.ex
+index e5006ae..aec7d0d 100644
+--- a/lib/web/plugs/movement_context_parser.ex
++++ b/lib/web/plugs/movement_context_parser.ex
+@@ -3,7 +3,7 @@ defmodule Accent.Plugs.MovementContextParser do
+ 
+   alias Accent.{Document, Repo, Version}
+   alias Accent.Scopes.Document, as: DocumentScope
+-  alias Accent.Scopes.Version, as: VersionScope
++  alias Accent.Versions.VersionMatcher
+   alias Movement.Context
+ 
+   plug(:validate_params)
+@@ -38,18 +38,14 @@ defmodule Accent.Plugs.MovementContextParser do
+     assign(conn, :document_path, extract_path_from_filename(file.filename))
+   end
+ 
+-  def assign_version(conn = %{assigns: %{project: project}, params: %{"version" => version}}, _) do
+-    Version
+-    |> VersionScope.from_tag(version)
+-    |> VersionScope.from_project(project.id)
+-    |> Repo.one()
+-    |> case do
++  def assign_version(conn = %{assigns: %{project: project}, params: %{"version" => version_param}}, _) do
++    case VersionMatcher.match(project, version_param) do
+       nil ->
+         conn
+         |> send_resp(:unprocessable_entity, "unknown version")
+         |> halt()
+ 
+-      version ->
++      version = %Version{} ->
+         assign(conn, :version, version)
+     end
+   end
+diff --git a/test/web/controllers/export_controller_test.exs b/test/web/controllers/export_controller_test.exs
+index 3fba158..21c7862 100644
+--- a/test/web/controllers/export_controller_test.exs
++++ b/test/web/controllers/export_controller_test.exs
+@@ -138,6 +138,102 @@ defmodule AccentTest.ExportController do
+     assert response.status == 404
+   end
+ 
++  test "export with a version requirement", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    %Translation{revision_id: revision.id, key: "ok", corrected_text: "baseline", proposed_text: "baseline", document_id: document.id} |> Repo.insert!()
++
++    # Versions are created in an arbitrary order, the highest compatible one wins
++    insert_versioned_translation(user, project, revision, document, "v2.0.0", "two")
++    insert_versioned_translation(user, project, revision, document, "latest", "ignored")
++    insert_versioned_translation(user, project, revision, document, "v1.10.0", "one-ten")
++    insert_versioned_translation(user, project, revision, document, "1.2.0", "one-two")
++
++    params = %{version: "~> 1.1", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "ok": "one-ten"
++           }
++           """
++  end
++
++  test "export with a version requirement and a range", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.2.0", "one-two")
++    insert_versioned_translation(user, project, revision, document, "v1.9.0", "one-nine")
++    insert_versioned_translation(user, project, revision, document, "v2.0.0", "two")
++
++    params = %{version: ">= 1.0.0 < 2.0.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "ok": "one-nine"
++           }
++           """
++  end
++
++  test "export with a version requirement and a partial version", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.9.0", "one-nine")
++    insert_versioned_translation(user, project, revision, document, "v2.0.0", "two")
++
++    params = %{version: "1.x", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "ok": "one-nine"
++           }
++           """
++  end
++
++  test "export with an exact tag when a higher version is compatible", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.2.0", "one-two")
++    insert_versioned_translation(user, project, revision, document, "1.1.0", "one-one")
++
++    params = %{version: "1.1.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "ok": "one-one"
++           }
++           """
++  end
++
++  test "export with a version requirement from another project", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    other_project = %Project{main_color: "#00f", name: "Other project"} |> Repo.insert!()
++    other_revision = %Revision{language_id: language.id, project_id: other_project.id, master: true} |> Repo.insert!()
++    other_document = %Document{project_id: other_project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, other_project, other_revision, other_document, "v9.0.0", "other-project")
++
++    insert_versioned_translation(user, project, revision, document, "v1.5.0", "one-five")
++
++    params = %{version: "~> 1.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "ok": "one-five"
++           }
++           """
++  end
++
++  test "export with a version requirement without compatible version", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.0.0", "one")
++
++    params = %{version: "~> 9.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++    response = get(conn, export_path(conn, [], params))
++
++    assert response.status == 404
++  end
++
+   test "export with order", %{conn: conn, project: project, revision: revision, language: language} do
+     document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
+     %Translation{revision_id: revision.id, key: "ok", corrected_text: "bar", proposed_text: "bar", document_id: document.id} |> Repo.insert!()
+@@ -185,4 +281,13 @@ defmodule AccentTest.ExportController do
+              "ok": "bar"
+            """
+   end
++
++  defp insert_versioned_translation(user, project, revision, document, tag, text) do
++    version = %Version{project_id: project.id, user_id: user.id, name: tag, tag: tag} |> Repo.insert!()
++
++    %Translation{revision_id: revision.id, key: "ok", corrected_text: text, proposed_text: text, document_id: document.id, version_id: version.id}
++    |> Repo.insert!()
++
++    version
++  end
+ end
+diff --git a/test/web/controllers/export_jipt_controller_test.exs b/test/web/controllers/export_jipt_controller_test.exs
+index 5783d0e..7cba7f4 100644
+--- a/test/web/controllers/export_jipt_controller_test.exs
++++ b/test/web/controllers/export_jipt_controller_test.exs
+@@ -8,7 +8,8 @@ defmodule AccentTest.ExportJIPTController do
+     Repo,
+     Revision,
+     Translation,
+-    User
++    User,
++    Version
+   }
+ 
+   @user %User{email: "test@test.com"}
+@@ -110,4 +111,66 @@ defmodule AccentTest.ExportJIPTController do
+              "test": "{^test@test2}"
+            """
+   end
++
++  test "export with a version requirement", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    # Versions are created in an arbitrary order, the highest compatible one wins
++    insert_versioned_translation(user, project, revision, document, "v2.0.0", "two")
++    insert_versioned_translation(user, project, revision, document, "latest", "ignored")
++    insert_versioned_translation(user, project, revision, document, "v1.10.0", "one-ten")
++    insert_versioned_translation(user, project, revision, document, "1.2.0", "one-two")
++
++    params = %{inline_render: true, version: "~> 1.1", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++
++    response =
++      conn
++      |> get(export_jipt_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "one-ten": "{^one-ten@test2}"
++           }
++           """
++  end
++
++  test "export with an exact tag when a higher version is compatible", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.2.0", "two")
++    insert_versioned_translation(user, project, revision, document, "1.1.0", "one-one")
++
++    params = %{inline_render: true, version: "1.1.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++
++    response =
++      conn
++      |> get(export_jipt_path(conn, [], params))
++
++    assert response.resp_body == """
++           {
++             "one-one": "{^one-one@test2}"
++           }
++           """
++  end
++
++  test "export with a version requirement without compatible version", %{conn: conn, user: user, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++    insert_versioned_translation(user, project, revision, document, "v1.0.0", "one")
++
++    params = %{inline_render: true, version: "~> 9.0", project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path}
++
++    response =
++      conn
++      |> get(export_jipt_path(conn, [], params))
++
++    assert response.status == 404
++  end
++
++  defp insert_versioned_translation(user, project, revision, document, tag, key) do
++    version = %Version{project_id: project.id, user_id: user.id, name: tag, tag: tag} |> Repo.insert!()
++
++    %Translation{revision_id: revision.id, key: key, corrected_text: "bar", proposed_text: "bar", document_id: document.id, version_id: version.id}
++    |> Repo.insert!()
++
++    version
++  end
+ end
+diff --git a/test/web/controllers/merge_controller_test.exs b/test/web/controllers/merge_controller_test.exs
+index 37962ec..7c25328 100644
+--- a/test/web/controllers/merge_controller_test.exs
++++ b/test/web/controllers/merge_controller_test.exs
+@@ -15,7 +15,8 @@ defmodule AccentTest.MergeController do
+     Repo,
+     Revision,
+     Translation,
+-    User
++    User,
++    Version
+   }
+ 
+   @user %User{email: "test@test.com"}
+@@ -128,4 +129,98 @@ defmodule AccentTest.MergeController do
+     assert merge_operation.user_id == user.id
+     assert merge_operation.revision_id == revision.id
+   end
++
++  test "merge with a version requirement", %{user: user, access_token: access_token, conn: conn, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    # Versions are created in an arbitrary order, the highest compatible one wins
++    higher = insert_version(user, project, "v2.0.0")
++    insert_version(user, project, "latest")
++    version = insert_version(user, project, "v1.10.0")
++    insert_version(user, project, "1.2.0")
++
++    targeted = insert_translation(revision, document, version, "test", "initial")
++    outside_version = insert_translation(revision, document, higher, "test2", "other")
++    unversioned = insert_translation(revision, document, nil, "test3", "outside")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path, version: "~> 1.1"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn %{event: "merge"} -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(merge_path(conn, []), body)
++
++    assert response.status == 200
++
++    [merge_on_proposed_operation] = from(o in Operation, where: [action: ^"merge_on_proposed"]) |> Repo.all()
++    merge_operation = from(o in Operation, where: [action: ^"merge"]) |> Repo.one()
++
++    assert merge_on_proposed_operation.key == "test"
++    assert merge_on_proposed_operation.version_id == version.id
++    assert merge_operation.version_id == version.id
++
++    assert Repo.get!(Translation, targeted.id).corrected_text == "F"
++    assert Repo.get!(Translation, outside_version.id).corrected_text == "other"
++    assert Repo.get!(Translation, unversioned.id).corrected_text == "outside"
++  end
++
++  test "merge with an exact tag when a higher version is compatible", %{user: user, access_token: access_token, conn: conn, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    higher = insert_version(user, project, "v1.2.0")
++    version = insert_version(user, project, "1.1.0")
++
++    targeted = insert_translation(revision, document, version, "test", "initial")
++    ignored = insert_translation(revision, document, higher, "test2", "other")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path, version: "1.1.0"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn %{event: "merge"} -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(merge_path(conn, []), body)
++
++    assert response.status == 200
++
++    [merge_on_proposed_operation] = from(o in Operation, where: [action: ^"merge_on_proposed"]) |> Repo.all()
++
++    assert merge_on_proposed_operation.key == "test"
++    assert merge_on_proposed_operation.version_id == version.id
++
++    assert Repo.get!(Translation, targeted.id).corrected_text == "F"
++    assert Repo.get!(Translation, ignored.id).corrected_text == "other"
++  end
++
++  test "merge with an unknown version", %{user: user, access_token: access_token, conn: conn, project: project, revision: revision, language: language} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    version = insert_version(user, project, "v1.0.0")
++    untouched = insert_translation(revision, document, version, "test", "initial")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: document.format, document_path: document.path, version: "~> 9.0"}
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(merge_path(conn, []), body)
++
++    assert response.status == 422
++    assert from(o in Operation, where: [action: ^"merge_on_proposed"]) |> Repo.all() == []
++    assert Repo.get!(Translation, untouched.id).corrected_text == "initial"
++  end
++
++  defp insert_version(user, project, tag) do
++    %Version{project_id: project.id, user_id: user.id, name: tag, tag: tag} |> Repo.insert!()
++  end
++
++  defp insert_translation(revision, document, version, key, text) do
++    %Translation{revision_id: revision.id, key: key, conflicted: true, corrected_text: text, proposed_text: text, document_id: document.id, version_id: version && version.id}
++    |> Repo.insert!()
++  end
+ end
+diff --git a/test/web/controllers/peek_controller_test.exs b/test/web/controllers/peek_controller_test.exs
+index f3150e9..2c79d3e 100644
+--- a/test/web/controllers/peek_controller_test.exs
++++ b/test/web/controllers/peek_controller_test.exs
+@@ -13,7 +13,8 @@ defmodule AccentTest.PeekController do
+     Repo,
+     Revision,
+     Translation,
+-    User
++    User,
++    Version
+   }
+ 
+   @user %User{email: "test@test.com"}
+@@ -172,4 +173,82 @@ defmodule AccentTest.PeekController do
+              }
+            ]
+   end
++
++  test "sync with a version requirement", %{access_token: access_token, conn: conn, project: project, revision: revision, language: language, user: user} do
++    document = %Document{project_id: project.id, path: "simple", format: "json"} |> Repo.insert!()
++
++    # Only the highest compatible version contains the translations of the file
++    version = insert_version(user, project, "v1.10.0")
++    insert_version(user, project, "v2.0.0")
++    insert_version(user, project, "latest")
++
++    for {key, text} <- [{"test", "F"}, {"test2", "D"}, {"test3", "New history please"}] do
++      %Translation{revision_id: revision.id, key: key, corrected_text: text, proposed_text: text, document_id: document.id, version_id: version.id} |> Repo.insert!()
++    end
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: "simple", version: "~> 1.1"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn %{event: "peek_sync"} -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(peek_sync_path(conn, :sync), body)
++      |> json_response(200)
++
++    assert get_in(response, ["data", "stats"]) == %{}
++    assert get_in(response, ["data", "operations"]) == %{}
++  end
++
++  test "merge with a version requirement", %{access_token: access_token, conn: conn, project: project, revision: revision, language: language, user: user} do
++    document = %Document{project_id: project.id, path: "test2", format: "json"} |> Repo.insert!()
++
++    insert_version(user, project, "v2.0.0")
++    version = insert_version(user, project, "v1.10.0")
++    lower = insert_version(user, project, "0.9")
++    insert_version(user, project, "master")
++
++    %Translation{revision_id: revision.id, key: "test", conflicted: true, corrected_text: "initial", proposed_text: "initial", document_id: document.id, version_id: version.id} |> Repo.insert!()
++    %Translation{revision_id: revision.id, key: "test2", conflicted: true, corrected_text: "ignored", proposed_text: "ignored", document_id: document.id, version_id: lower.id} |> Repo.insert!()
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: document.path, version: "~> 1.1"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn %{event: "peek_merge"} -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(peek_merge_path(conn, :merge), body)
++      |> json_response(200)
++
++    assert get_in(response, ["data", "stats", revision.id]) == %{"merge_on_proposed" => 1}
++
++    assert get_in(response, ["data", "operations", revision.id]) == [
++             %{
++               "action" => "merge_on_proposed",
++               "key" => "test",
++               "previous-text" => "initial",
++               "text" => "F"
++             }
++           ]
++  end
++
++  test "sync with an unknown version", %{access_token: access_token, conn: conn, project: project, language: language, user: user} do
++    insert_version(user, project, "v1.0.0")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: "simple", version: "~> 9.0"}
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(peek_sync_path(conn, :sync), body)
++
++    assert response.status == 422
++  end
++
++  defp insert_version(user, project, tag) do
++    %Version{project_id: project.id, user_id: user.id, name: tag, tag: tag} |> Repo.insert!()
++  end
+ end
+diff --git a/test/web/controllers/sync_controller_test.exs b/test/web/controllers/sync_controller_test.exs
+index 2830e48..003f180 100644
+--- a/test/web/controllers/sync_controller_test.exs
++++ b/test/web/controllers/sync_controller_test.exs
+@@ -14,7 +14,9 @@ defmodule AccentTest.SyncController do
+     Project,
+     Repo,
+     Revision,
+-    User
++    Translation,
++    User,
++    Version
+   }
+ 
+   @user %User{email: "test@test.com"}
+@@ -30,9 +32,9 @@ defmodule AccentTest.SyncController do
+     project = %Project{main_color: "#f00", name: "My project"} |> Repo.insert!()
+ 
+     %Collaborator{project_id: project.id, user_id: user.id, role: "admin"} |> Repo.insert!()
+-    %Revision{language_id: french_language.id, project_id: project.id, master: true} |> Repo.insert!()
++    revision = %Revision{language_id: french_language.id, project_id: project.id, master: true} |> Repo.insert!()
+ 
+-    {:ok, [access_token: access_token, user: user, project: project, language: french_language]}
++    {:ok, [access_token: access_token, user: user, project: project, revision: revision, language: french_language]}
+   end
+ 
+   test "sync with operations", %{user: user, access_token: access_token, conn: conn, project: project, language: language} do
+@@ -64,4 +66,78 @@ defmodule AccentTest.SyncController do
+ 
+     assert response.status == 200
+   end
++
++  test "sync with a version requirement", %{user: user, access_token: access_token, conn: conn, project: project, revision: revision, language: language} do
++    # Versions are created in an arbitrary order, the highest compatible one wins
++    insert_version(user, project, "v2.0.0")
++    insert_version(user, project, "latest")
++    version = insert_version(user, project, "v1.10.0")
++    insert_version(user, project, "1.2.0")
++
++    other_document = %Document{project_id: project.id, path: "other", format: "json"} |> Repo.insert!()
++    outside = %Translation{revision_id: revision.id, key: "test", corrected_text: "untouched", proposed_text: "untouched", document_id: other_document.id} |> Repo.insert!()
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: "simple", version: "~> 1.1"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn _ -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(sync_path(conn, []), body)
++
++    assert response.status == 200
++
++    new_operations = from(o in Operation, where: [action: ^"new"]) |> Repo.all()
++    sync_operation = from(o in Operation, where: [action: ^"sync"]) |> Repo.one()
++
++    assert length(new_operations) == 3
++    assert Enum.all?(new_operations, &(&1.version_id == version.id))
++    assert sync_operation.version_id == version.id
++
++    assert from(t in Translation, where: [version_id: ^version.id], select: t.key) |> Repo.all() |> Enum.sort() == ["test", "test2", "test3"]
++    assert from(t in Translation, where: is_nil(t.version_id), select: t.id) |> Repo.all() == [outside.id]
++  end
++
++  test "sync with an exact tag when a higher version is compatible", %{access_token: access_token, conn: conn, project: project, language: language, user: user} do
++    higher = insert_version(user, project, "v1.2.0")
++    version = insert_version(user, project, "1.1.0")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: "simple", version: "1.1.0"}
++
++    Accent.Hook.BroadcasterMock
++    |> expect(:notify, fn _ -> :ok end)
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(sync_path(conn, []), body)
++
++    assert response.status == 200
++
++    new_operations = from(o in Operation, where: [action: ^"new"]) |> Repo.all()
++
++    assert length(new_operations) == 3
++    assert Enum.all?(new_operations, &(&1.version_id == version.id))
++    assert Enum.all?(new_operations, &(&1.version_id != higher.id))
++  end
++
++  test "sync with an unknown version", %{access_token: access_token, conn: conn, project: project, language: language, user: user} do
++    insert_version(user, project, "v1.0.0")
++
++    body = %{file: file(), project_id: project.id, language: language.slug, document_format: "json", document_path: "simple", version: "~> 9.0"}
++
++    response =
++      conn
++      |> put_req_header("authorization", "Bearer #{access_token.token}")
++      |> post(sync_path(conn, []), body)
++
++    assert response.status == 422
++    assert from(o in Operation, where: [action: ^"new"]) |> Repo.all() == []
++  end
++
++  defp insert_version(user, project, tag) do
++    %Version{project_id: project.id, user_id: user.id, name: tag, tag: tag} |> Repo.insert!()
++  end
+ end
