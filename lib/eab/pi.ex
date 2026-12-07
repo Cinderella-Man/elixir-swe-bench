@@ -171,6 +171,8 @@ defmodule Eab.Pi do
       speed: nil,
       stop_reason: nil,
       reply_bound: nil,
+      # The most a server's prompt has exceeded its own count so far in this attempt.
+      count_shortfall: 0,
       # The largest prompt plus reply of any model call so far (ADR 0022).
       peak_context: nil,
       error: nil,

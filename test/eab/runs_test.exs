@@ -475,6 +475,60 @@ defmodule Eab.RunsTest do
     assert source_files() == original
   end
 
+  test "chosen evaluation errors run again inside their run with its seed; graded outcomes stay" do
+    parent = self()
+    Runs.subscribe()
+    {source, [passed, failed, error_a, error_b | _]} = partial_source()
+
+    Application.put_env(:eab, :runner, fn run, _, _ ->
+      send(parent, {:rerun, run, Eab.Checkpoints.plan(run)})
+
+      receive do
+        :finish -> :ok
+      end
+    end)
+
+    assert {:error, message} = Runs.rerun_errors("source", [], endpoint(), "")
+    assert message =~ "Choose at least one"
+
+    for cases <- [["unknown"], [error_a, error_a]] do
+      assert {:error, message} = Runs.rerun_errors("source", cases, endpoint(), "")
+      assert message =~ "Choose distinct cases"
+    end
+
+    for graded <- [passed, failed] do
+      assert {:error, message} = Runs.rerun_errors("source", [graded], endpoint(), "")
+      assert message =~ "no evaluation error"
+    end
+
+    other = Map.put(endpoint(), "model", "another")
+    assert {:error, message} = Runs.rerun_errors("source", [error_a], other, "")
+    assert message =~ "differ"
+
+    assert {:ok, "source"} = Runs.rerun_errors("source", [error_a], endpoint(), "")
+    assert_receive {:rerun, run, plan}, 3000
+    assert run["id"] == "source" and run["settings"] == source["settings"]
+    assert run["message"] =~ "Running 1 evaluation error again"
+    assert error_a in plan.restart and error_b not in plan.restart
+    assert Map.keys(plan.retained) |> Enum.sort() == Enum.sort([passed, failed, error_b])
+    assert run["attempts"][error_b]["error"] == "server_is_overloaded"
+    refute Map.has_key?(run["attempts"], error_a)
+    assert run["generations"][error_a] == 2
+
+    assert [%{"case" => ^error_a, "generation" => 1, "status" => "error"} = archived] =
+             run["attempt_history"]
+
+    assert archived["error"] == "server_is_overloaded"
+
+    assert File.read!(Store.path("runs/source/#{archived["artifacts"]}/model.patch")) ==
+             "original partial patch"
+
+    refute File.exists?(Store.path("runs/source/#{error_a}"))
+    assert :ok = Eab.Checkpoints.validate_run!(run, endpoint(), source["settings"])
+    Runs.stop()
+    await_cleanup()
+  end
+
   defp partial_source do
     release = Eab.Release.freeze()
     cases = release["protocol"]["inventory"]["cases"]

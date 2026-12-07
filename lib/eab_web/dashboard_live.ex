@@ -673,6 +673,21 @@ defmodule EabWeb.DashboardLive do
     end
   end
 
+  def handle_event("rerun_errors", _, %{assigns: %{endpoint: nil}} = socket),
+    do:
+      {:noreply,
+       assign(socket, error: "Connect the model this run used before running its errors again")}
+
+  def handle_event("rerun_errors", params, socket) do
+    assigns = socket.assigns
+    cases = List.wrap(params["cases"])
+
+    case Runs.rerun_errors(assigns.selected, cases, assigns.endpoint, assigns.key) do
+      {:ok, _} -> {:noreply, refresh(assign(socket, error: nil))}
+      {:error, message} -> {:noreply, assign(socket, error: message)}
+    end
+  end
+
   def handle_event("rerun_case", %{"id" => case_id}, %{assigns: %{endpoint: nil}} = socket),
     do:
       {:noreply,
@@ -1178,6 +1193,17 @@ defmodule EabWeb.DashboardLive do
   defp outcome(%{"status" => "completed", "grade" => %{"passed" => false}}), do: "Failed"
   defp outcome(attempt), do: String.capitalize(attempt["status"] || "incomplete")
 
+  # A stopped run's evaluation errors, which can be run again inside it, with their messages.
+  defp evaluation_errors(%{"release_id" => release, "status" => status} = run)
+       when is_binary(release) and status in ~w(interrupted cancelled error) do
+    for id <- run["cases"],
+        attempt = get_in(run, ["attempts", id]),
+        attempt["status"] == "error",
+        do: {id, attempt["error"]}
+  end
+
+  defp evaluation_errors(_run), do: []
+
   defp case_status(run, id) do
     phase = get_in(run, ["case_phases", id]) || if(run["current_case"] == id, do: run["phase"])
 
@@ -1287,6 +1313,7 @@ defmodule EabWeb.DashboardLive do
             do: Enum.count(assigns.run["cases"], &(case_status(assigns.run, &1) == "Error")),
             else: 0
           ),
+        evaluation_errors: evaluation_errors(assigns.run),
         project_counts: Enum.frequencies_by(assigns.cases, &(&1["project"] || &1["suite"]))
       )
 
@@ -2038,6 +2065,39 @@ defmodule EabWeb.DashboardLive do
             >
               Resume unfinished cases
             </button>
+            <form
+              :if={@evaluation_errors != []}
+              id="rerun-errors"
+              class="rerun-errors"
+              phx-submit="rerun_errors"
+            >
+              <fieldset>
+                <legend>Run evaluation errors again in this run</legend>
+                <label :for={{id, message} <- @evaluation_errors} class="rerun-error-case">
+                  <input type="checkbox" name="cases[]" value={id} checked />
+                  <span class="case-id">{id}</span>
+                  <span :if={message} class="fine-print">{String.slice(message, 0, 160)}</span>
+                </label>
+              </fieldset>
+              <button
+                id="rerun-errors-submit"
+                type="submit"
+                class="secondary"
+                disabled={
+                  is_nil(@endpoint) or @detecting or @cache_busy or busy?(@snapshot) or
+                    @snapshot.cleaning or
+                    not is_nil(@snapshot.cleanup_error)
+                }
+              >
+                Run selected cases again
+              </button>
+              <p class="fine-print">
+                Each selected case starts again from scratch on the connected model, which must be the one this run used, with this run's settings and seed {get_in(
+                  @run,
+                  ["settings", "seed"]
+                ) || "(none)"}. The new result replaces the error in this run and its score; the errored attempt stays in the run's folder under prior-attempts. Passed and failed cases are never run again here.
+              </p>
+            </form>
             <div class="scoreboard" aria-label="Run score">
               <div class="metric passed">
                 <span>Passed</span><strong>{@score["passed"]}</strong>

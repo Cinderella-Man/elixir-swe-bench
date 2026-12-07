@@ -540,6 +540,47 @@ defmodule EabWeb.DashboardTest do
     assert has_element?(view, "#case-rerun [role=alert]", "Connect the model this run used")
   end
 
+  test "a stopped run offers its evaluation errors, and only those, to run again inside it" do
+    id = "error-rerun-test"
+    [a, b, c | _] = Eab.Inventory.all()
+
+    run = %{
+      "id" => id,
+      "created_at" => "9999-01-01T00:00:00Z",
+      "status" => "error",
+      "cleanup_pending" => false,
+      "release_id" => String.duplicate("a", 64),
+      "experiment_id" => String.duplicate("e", 64),
+      "cases" => [a, b, c],
+      "attempts" => %{
+        a => %{"status" => "completed", "grade" => %{"passed" => true}},
+        b => %{"status" => "error", "error" => "Prompt count differs from generation accounting"},
+        c => %{"status" => "completed", "grade" => %{"passed" => false}}
+      },
+      "settings" => %{"seed" => 193_788_723},
+      "model" => %{"model" => "synthetic"}
+    }
+
+    Eab.Store.write("runs/#{id}/run.json", run)
+    Eab.Store.index_run(run)
+    on_exit(fn -> File.rm_rf!(Eab.Store.path("runs/#{id}")) end)
+    {:ok, view, _} = live(build_conn(), "/")
+    assert has_element?(view, "#rerun-errors input[type=checkbox][value='#{b}'][checked]")
+    refute has_element?(view, "#rerun-errors input[value='#{a}']")
+    refute has_element?(view, "#rerun-errors input[value='#{c}']")
+    assert has_element?(view, "#rerun-errors", "Prompt count differs")
+    assert has_element?(view, "#rerun-errors", "seed 193788723")
+    assert has_element?(view, "#rerun-errors-submit[disabled]")
+    view |> form("#rerun-errors", %{"cases" => [b]}) |> render_submit()
+    assert has_element?(view, "[role=alert]", "Connect the model this run used")
+
+    # A completed run has no errors to offer.
+    Eab.Store.write("runs/#{id}/run.json", Map.put(run, "status", "completed"))
+    Eab.Store.index_run(Map.put(run, "status", "completed"))
+    {:ok, view, _} = live(build_conn(), "/")
+    refute has_element?(view, "#rerun-errors")
+  end
+
   test "a published series offers its cut-off cases to run again first" do
     run = publication_run()
     [first, cut | _] = run["cases"]

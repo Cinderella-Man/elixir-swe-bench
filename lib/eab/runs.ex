@@ -35,7 +35,20 @@ defmodule Eab.Runs do
     do: GenServer.call(__MODULE__, {:start, endpoint, key, settings, opts}, 30_000)
 
   def resume(id, endpoint, key, settings),
-    do: GenServer.call(__MODULE__, {:resume, id, endpoint, key, settings}, 30_000)
+    do: GenServer.call(__MODULE__, {:resume, id, endpoint, key, settings, []}, 30_000)
+
+  @doc """
+  Runs the chosen evaluation errors of a stopped run again inside that run, as a resume does:
+  each starts from scratch with the run's own settings and seed on the connected model, which
+  must be the one the run used. The errored attempt is archived beside the run, as an
+  interrupted one is on resume, and the new attempt takes its place in the run's score. Graded
+  passes and failures are never run again here. Unfinished cases resume with them.
+  """
+  def rerun_errors(_id, [], _endpoint, _key),
+    do: {:error, "Choose at least one evaluation error to run again"}
+
+  def rerun_errors(id, cases, endpoint, key),
+    do: GenServer.call(__MODULE__, {:resume, id, endpoint, key, nil, cases}, 30_000)
 
   def retry_errors(id, key),
     do: GenServer.call(__MODULE__, {:partial, id, :errors, key}, 30_000)
@@ -339,18 +352,20 @@ defmodule Eab.Runs do
     error -> {:reply, {:error, Exception.message(error)}, state}
   end
 
-  def handle_call({:resume, _, _, _, _}, _from, state)
+  def handle_call({:resume, _, _, _, _, _}, _from, state)
       when not is_nil(state.active) or not is_nil(state.cleanup) or
              not is_nil(state.cleanup_error),
       do: {:reply, {:error, "Wait for the active run and container cleanup to finish"}, state}
 
-  def handle_call({:resume, id, endpoint, key, settings}, _from, state) do
+  def handle_call({:resume, id, endpoint, key, settings, rerun}, _from, state) do
     run = Store.run(id) || raise "Run not found"
 
     unless run["status"] in ~w(interrupted cancelled error),
       do: raise("This run cannot be resumed")
 
     if run["cleanup_pending"] == true, do: raise("Container cleanup must finish before resume")
+    # Errors run again with the run's own settings, so its seed and thinking level carry over.
+    settings = settings || run["settings"]
     # A local run's caps are no longer a choice (ADRs 0015 and 0016); a resumed run keeps its own.
     settings = Map.merge(settings, Map.take(run["settings"], caps(endpoint)))
     # Its seed was drawn at random (ADR 0025): a blank seed field means the run's own.
@@ -360,7 +375,7 @@ defmodule Eab.Runs do
         else: settings
 
     Checkpoints.validate_run!(run, endpoint, Model.settings(endpoint, settings))
-    plan = Checkpoints.plan(run)
+    plan = run |> Checkpoints.plan() |> rerun_errors!(run, rerun)
 
     unless plan.restart != [] or map_size(plan.submissions) > 0,
       do:
@@ -376,7 +391,13 @@ defmodule Eab.Runs do
         "status" => "running",
         "phase" => "resuming",
         "current_case" => nil,
-        "message" => "Resuming unfinished cases; completed outcomes are preserved",
+        "message" =>
+          if(rerun == [],
+            do: "Resuming unfinished cases; completed outcomes are preserved",
+            else:
+              "Running #{length(rerun)} evaluation error#{if length(rerun) == 1, do: "", else: "s"} " <>
+                "again; graded outcomes are preserved"
+          ),
         "attempts" =>
           Map.new(plan.retained, fn {id, record} -> {id, Eab.Evidence.compact(record)} end),
         "case_phases" => Map.new(plan.retained, fn {id, result} -> {id, result["status"]} end),
@@ -389,6 +410,7 @@ defmodule Eab.Runs do
 
     Store.event(id, %{
       "phase" => "resuming",
+      "errors_rerun" => rerun,
       "completed_reused" => map_size(plan.retained),
       "saved_submissions" => map_size(plan.submissions),
       "fresh_attempts" => length(plan.restart)
@@ -585,6 +607,26 @@ defmodule Eab.Runs do
   end
 
   def handle_info(_, state), do: {:noreply, state}
+
+  # Moves the chosen evaluation errors from the kept outcomes to the cases started afresh.
+  defp rerun_errors!(plan, _run, []), do: plan
+
+  defp rerun_errors!(plan, run, cases) do
+    unless is_list(cases) and cases == Enum.uniq(cases) and
+             Enum.all?(cases, &(&1 in run["cases"])),
+           do: raise("Choose distinct cases from this run")
+
+    for id <- cases do
+      unless get_in(plan.retained, [id, "status"]) == "error",
+        do: raise("#{id} has no evaluation error to run again; graded outcomes are kept")
+    end
+
+    %{
+      plan
+      | retained: Map.drop(plan.retained, cases),
+        restart: Enum.filter(run["cases"], &(&1 in plan.restart or &1 in cases))
+    }
+  end
 
   defp partial_cases(source, :errors) do
     cases =

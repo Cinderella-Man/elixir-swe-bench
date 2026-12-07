@@ -735,6 +735,60 @@ defmodule Eab.PiTest do
     assert payload["max_tokens"] == 16384 - 42 - settings["safety_tokens"]
   end
 
+  test "a server that reads more than it counted keeps the attempt going and leaves that room", %{
+    prefix: prefix
+  } do
+    parent = self()
+    model = endpoint("strata")
+    settings = Model.settings(model)
+
+    frame = %{
+      "type" => "request",
+      "id" => "1",
+      "method" => "POST",
+      "path" => "/v1/messages",
+      "body" => %{"messages" => [%{"role" => "user", "content" => "ticket"}], "tools" => []}
+    }
+
+    # Strata counts 40 tokens but its generation reports reading 42, as Strata 0.2 did past
+    # 85% of its context (2026-12-05).
+    Application.put_env(:eab, :http_request, fn opts ->
+      if String.ends_with?(opts[:url], "/count_tokens") do
+        {:ok, %{status: 200, body: count_reply("strata", 40)}}
+      else
+        send(parent, {:allowance, opts[:json]["max_tokens"]})
+        {:ok, %{status: 200, body: response("strata", false)}}
+      end
+    end)
+
+    run_id = prefix |> String.split("/") |> Enum.at(1)
+    state = Pi.state(model, "", settings, "#{prefix}/strata", fn _ -> :ok end)
+
+    state =
+      Eab.Activity.with_case(run_id, "strata", "", fn ->
+        {reply, state} = PiGateway.request(frame, state)
+        assert reply["status"] == 200
+        assert state.error == nil
+        room = settings["window_tokens"] - 40 - settings["safety_tokens"]
+        assert_receive {:allowance, ^room}
+        usage = Store.read("#{prefix}/strata/usage-0000.json")
+        assert usage["input_tokens"] == 42 and usage["counted_input_tokens"] == 40
+        assert state.count_shortfall == 2
+
+        # The next reply leaves room for the 2 tokens the server read beyond its count.
+        {reply, state} = PiGateway.request(frame, state)
+        assert reply["status"] == 200
+        shorter = room - 2
+        assert_receive {:allowance, ^shorter}
+        state
+      end)
+
+    assert state.calls == 2
+
+    assert File.read!(Store.path("runs/#{run_id}/strata/activity.log")) =~
+             "The server read 42 prompt tokens where 40 were counted"
+  end
+
   test "budgets stop forwarding, count exact Pi requests and retain endpoint errors", %{
     prefix: prefix
   } do

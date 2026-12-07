@@ -149,7 +149,8 @@ defmodule Eab.PiGateway do
     Store.write("#{state.prefix}/request-#{step}.json", payload, state.key)
     Activity.note("Counting prompt tokens for model call #{state.calls + 1}")
     count = Model.count(state.endpoint, state.key, payload)
-    {allowance, bound} = reply_limit(state.settings, remaining, count)
+    # Once a server has read more than it counted, later replies leave room for that much more.
+    {allowance, bound} = reply_limit(state.settings, remaining, count + state.count_shortfall)
     # nil: the request names no reply limit and the server fills the context's room itself.
     limit =
       if Model.server_sizes_reply?(state.endpoint, state.settings, bound),
@@ -193,8 +194,12 @@ defmodule Eab.PiGateway do
         if usage["counted_input_tokens"],
           do:
             Activity.note(
-              "Project Maya's loop guard changed the prompt after it was counted: " <>
-                "counted #{count} tokens, Maya read #{usage["input_tokens"]}"
+              "The server read #{usage["input_tokens"]} prompt tokens where #{count} were " <>
+                "counted; its own figure is this call's record" <>
+                if(state.endpoint["backend"] == "maya",
+                  do: " (Project Maya's loop guard may change a prompt after it is counted)",
+                  else: ""
+                )
             )
 
         # Speed is recorded only while elapsed time is (ADR 0014).
@@ -206,7 +211,8 @@ defmodule Eab.PiGateway do
           state
           | generated_tokens: state.generated_tokens + usage["output_tokens"],
             peak_context: ContextSize.peak(state.peak_context, usage),
-            speed: ModelSpeed.add(state.speed, speed)
+            speed: ModelSpeed.add(state.speed, speed),
+            count_shortfall: max(state.count_shortfall, usage["input_tokens"] - count)
         }
 
         persist(state)

@@ -66,7 +66,7 @@ defmodule Eab.ModelTest do
     refute Model.local?(%{"backend" => "claude_code"})
   end
 
-  test "stream accounting includes cached input and rejects missing or excessive usage" do
+  test "stream accounting includes cached input, keeps the server's prompt and rejects missing or excessive usage" do
     strata =
       "data: " <>
         Jason.encode!(%{
@@ -79,7 +79,6 @@ defmodule Eab.ModelTest do
         }) <> "\n\ndata: {\"type\":\"message_stop\"}\n\n"
 
     assert Model.stream_usage(endpoint("strata"), strata, 100, 20)["output_tokens"] == 12
-    assert_raise RuntimeError, fn -> Model.stream_usage(endpoint("strata"), strata, 10, 20) end
     assert_raise RuntimeError, fn -> Model.stream_usage(endpoint("strata"), strata, 100, 11) end
 
     # Strata 0.2 streams the whole prompt first, then re-reports it as one input
@@ -102,11 +101,13 @@ defmodule Eab.ModelTest do
         }) <>
         "\n\ndata: {\"type\":\"message_stop\"}\n\n"
 
-    assert Model.stream_usage(endpoint("strata"), strata_0_2, 100, 20)["input_tokens"] == 100
+    assert Model.stream_usage(endpoint("strata"), strata_0_2, 100, 20) ==
+             %{"input_tokens" => 100, "output_tokens" => 12}
 
-    assert_raise RuntimeError, fn ->
-      Model.stream_usage(endpoint("strata"), strata_0_2, 35, 20)
-    end
+    # Past 85% of its context Strata 0.2's count fell short of the prompt its generation read.
+    # The server's figure is the record, beside the gateway's count, and the attempt goes on.
+    assert Model.stream_usage(endpoint("strata"), strata_0_2, 97, 20) ==
+             %{"input_tokens" => 100, "output_tokens" => 12, "counted_input_tokens" => 97}
 
     llama =
       "data: " <>
@@ -118,7 +119,7 @@ defmodule Eab.ModelTest do
     assert Model.stream_usage(endpoint(), llama, 20, 8)["output_tokens"] == 5
 
     # Project Maya's loop guard may change a prompt after it was counted: Maya's own count is
-    # the record, beside the gateway's. Other servers must match the count exactly.
+    # the record, beside the gateway's, as it is for every server.
     edited =
       "data: " <>
         Jason.encode!(%{
@@ -132,7 +133,10 @@ defmodule Eab.ModelTest do
     assert Model.stream_usage(endpoint("maya"), edited, 25, 8) ==
              %{"input_tokens" => 25, "output_tokens" => 5}
 
-    assert_raise RuntimeError, fn -> Model.stream_usage(endpoint(), edited, 20, 8) end
+    assert Model.stream_usage(endpoint(), edited, 20, 8)["counted_input_tokens"] == 20
+
+    no_prompt = String.replace(llama, ~s("prompt_tokens":20), ~s("prompt_tokens":0))
+    assert_raise RuntimeError, fn -> Model.stream_usage(endpoint(), no_prompt, 20, 8) end
 
     # With no reply limit sent, the room Maya's prompt left in its context bounds the reply.
     assert Model.stream_usage(endpoint("maya"), edited, 25, nil)["output_tokens"] == 5

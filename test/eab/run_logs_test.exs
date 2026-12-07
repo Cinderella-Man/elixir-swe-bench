@@ -207,6 +207,39 @@ defmodule Eab.RunLogsTest do
     assert saved["replacements"] == 4
   end
 
+  test "attempts a resume set aside are listed in the summary, without machine names", %{
+    id: id,
+    root: root
+  } do
+    about = fn run ->
+      saved = RunLogs.save!(run, root: root)
+      Jason.decode!(File.read!(Path.join(saved["path"], "run-summary.json")))
+    end
+
+    refute Map.has_key?(about.(pi_run(id)), "archived_attempts")
+
+    history = [
+      %{
+        "case" => "case-b",
+        "generation" => 1,
+        "status" => "error",
+        "error" => "Cannot reach endpoint /v1/messages: modelrig.tail0a1b2c.ts.net closed",
+        "calls" => 126,
+        "generated_tokens" => 86_363,
+        "artifacts" => "prior-attempts/case-b/1"
+      }
+    ]
+
+    assert [archived] =
+             about.(Map.put(pi_run(id), "attempt_history", history))["archived_attempts"]
+
+    assert Map.take(archived, ~w(case generation status calls)) ==
+             %{"case" => "case-b", "generation" => 1, "status" => "error", "calls" => 126}
+
+    refute archived["error"] =~ "modelrig"
+    refute Map.has_key?(archived, "artifacts")
+  end
+
   test "a Claude Code run keeps its transcripts without the account's identifiers",
        %{id: id, root: root} do
     organization = "0f3a9c1e-1111-2222-3333-444455556666"

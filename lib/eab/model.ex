@@ -274,15 +274,15 @@ defmodule Eab.Model do
 
     unless complete, do: raise("Model stream ended without a completion marker")
 
-    # Project Maya's loop guard may add a note to a conversation that repeats itself, or leave
-    # repeated rounds out, after the prompt was counted. Maya's own count of the prompt it read
-    # is then the record, with the gateway's count beside it.
-    edited =
-      endpoint["backend"] == "maya" and is_integer(input) and input > 0 and
-        input != expected_input
+    # The prompt a server says it read may differ from its count of the same request. Project
+    # Maya's loop guard may add a note or leave repeated rounds out after the count, and Strata
+    # 0.2's count fell short of its generation's by 88 to 370 tokens on every call past 85% of
+    # a 262,144-token context (seen 2026-12-05). The server's own figure for the prompt it read
+    # is then the call's record, with the gateway's count beside it, and the attempt goes on.
+    unless is_integer(input) and input > 0,
+      do: raise("Model stream reported no prompt accounting")
 
-    unless input == expected_input or edited,
-      do: raise("Prompt count differs from generation accounting")
+    edited = input != expected_input
 
     # No reply limit was sent: the server filled the room the prompt it read left in its
     # context, less the same 8-token margin the gateway keeps.
