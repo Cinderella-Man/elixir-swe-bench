@@ -30,7 +30,13 @@ defmodule Eab.PiGateway do
         exchange(frame, state)
     end
   rescue
-    error -> error_reply(frame, state, Store.redact(Exception.message(error), state.key))
+    # A count the server refuses for a full context ends the attempt as the gateway's would.
+    error in Model.ContextFull ->
+      Activity.note("The server refused to count the next prompt: #{Exception.message(error)}")
+      stopped(frame, state, "context_budget")
+
+    error ->
+      error_reply(frame, state, Store.redact(Exception.message(error), state.key))
   end
 
   defp exchange(frame, %{endpoint: %{"backend" => "openai_subscription"}} = state) do
@@ -219,7 +225,17 @@ defmodule Eab.PiGateway do
         state.emit.("Pi: call #{state.calls}, #{state.generated_tokens} generated tokens")
         {reply(frame, 200, "text/event-stream", body), state}
       rescue
-        error -> error_reply(frame, state, Store.redact(Exception.message(error), state.key))
+        # The server found no room for an answer: the context is full, as when the gateway's
+        # count leaves none, so the current patch is graded. The refused call generated nothing.
+        error in Model.ContextFull ->
+          Activity.note(
+            "The server refused model call #{state.calls}: #{Exception.message(error)}"
+          )
+
+          stopped(frame, %{state | calls: state.calls - 1}, "context_budget")
+
+        error ->
+          error_reply(frame, state, Store.redact(Exception.message(error), state.key))
       end
     end
   end

@@ -1,3 +1,11 @@
+defmodule Eab.Model.ContextFull do
+  @moduledoc """
+  A model server refused a request because its prompt leaves no room for an answer in the
+  context: the context is full, as when the gateway's own count leaves none.
+  """
+  defexception [:message]
+end
+
 defmodule Eab.Model do
   @moduledoc "Discovery and native request/accounting adapters for llama.cpp, stock Strata and Project Maya."
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000]
@@ -275,10 +283,11 @@ defmodule Eab.Model do
     unless complete, do: raise("Model stream ended without a completion marker")
 
     # The prompt a server says it read may differ from its count of the same request. Project
-    # Maya's loop guard may add a note or leave repeated rounds out after the count, and Strata
-    # 0.2's count fell short of its generation's by 88 to 370 tokens on every call past 85% of
-    # a 262,144-token context (seen 2026-12-05). The server's own figure for the prompt it read
-    # is then the call's record, with the gateway's count beside it, and the attempt goes on.
+    # Maya's loop guard may add a note or leave repeated rounds out after the count, and past 85%
+    # of its context Strata renders a request that does not ask for thinking again with thinking
+    # off, which its count does not (88 to 370 tokens more, seen 2026-12-05). The server's own
+    # figure for the prompt it read is then the call's record, with the gateway's count beside
+    # it, and the attempt goes on.
     unless is_integer(input) and input > 0,
       do: raise("Model stream reported no prompt accounting")
 
@@ -426,8 +435,15 @@ defmodule Eab.Model do
 
         raise "Endpoint #{route} returned HTTP #{code} with an unexpected response format; expected #{expected}"
 
-      {:ok, %{status: code}} ->
-        raise "Endpoint #{route} returned HTTP #{code}"
+      {:ok, %{status: code} = response} ->
+        reason = refusal(Map.get(response, :body), key)
+
+        message =
+          "Endpoint #{route} returned HTTP #{code}" <> if(reason, do: ": " <> reason, else: "")
+
+        if code == 400 and context_full?(reason),
+          do: raise(Eab.Model.ContextFull, message),
+          else: raise(message)
 
       {:error, %Req.TransportError{} = error} ->
         detail = Eab.Store.redact(Exception.message(error), key)
@@ -438,6 +454,31 @@ defmodule Eab.Model do
         raise "Cannot reach endpoint #{route}; check its address, readiness and credentials"
     end
   end
+
+  # What a server said when it refused a request, shortened and without the API key.
+  defp refusal(body, key) do
+    text =
+      cond do
+        is_binary(body) -> body
+        is_map(body) or is_list(body) -> Jason.encode!(body)
+        true -> nil
+      end
+
+    if is_binary(text) and String.trim(text) != "",
+      do: text |> String.trim() |> String.slice(0, 600) |> Eab.Store.redact(key)
+  end
+
+  # Strata and Project Maya refuse a prompt that leaves less room than an answer needs in
+  # Anthropic's words (Strata answers this below 1,024 tokens of room); llama.cpp names its
+  # exceed_context_size_error.
+  @context_full [
+    "prompt is too long",
+    "exceed context limit",
+    "exceed_context_size_error",
+    "exceeds the available context size"
+  ]
+  defp context_full?(reason),
+    do: is_binary(reason) and Enum.any?(@context_full, &String.contains?(reason, &1))
 
   @doc false
   # Shared connection-retry policy for hosted transports with their own status handling.

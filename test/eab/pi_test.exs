@@ -789,6 +789,52 @@ defmodule Eab.PiTest do
              "The server read 42 prompt tokens where 40 were counted"
   end
 
+  test "a server that refuses a prompt for a full context ends the attempt as a full context", %{
+    prefix: prefix
+  } do
+    model = endpoint("strata")
+    settings = Model.settings(model)
+
+    frame = %{
+      "type" => "request",
+      "id" => "1",
+      "method" => "POST",
+      "path" => "/v1/messages",
+      "body" => %{"messages" => [%{"role" => "user", "content" => "ticket"}], "tools" => []}
+    }
+
+    refusal = %{
+      "type" => "error",
+      "error" => %{
+        "type" => "invalid_request_error",
+        "message" => "prompt is too long: 42 tokens"
+      }
+    }
+
+    Application.put_env(:eab, :http_request, fn opts ->
+      if String.ends_with?(opts[:url], "/count_tokens"),
+        do: {:ok, %{status: 200, body: count_reply("strata", 42)}},
+        else: {:ok, %{status: 400, body: Jason.encode!(refusal)}}
+    end)
+
+    state = Pi.state(model, "", settings, "#{prefix}/full", fn _ -> :ok end)
+    {reply, stopped} = PiGateway.request(frame, state)
+    assert reply["status"] == 429
+    assert Jason.decode!(reply["body"])["error"]["type"] == "budget_exhausted"
+    assert stopped.stop_reason == "context_budget"
+    assert stopped.error == nil
+    assert stopped.calls == 0
+    assert Store.read("#{prefix}/full/agent-progress.json")["stop_reason"] == "context_budget"
+
+    # A count refused the same way ends it too.
+    Application.put_env(:eab, :http_request, fn _ ->
+      {:ok, %{status: 400, body: Jason.encode!(refusal)}}
+    end)
+
+    {reply, stopped} = PiGateway.request(frame, state)
+    assert reply["status"] == 429 and stopped.stop_reason == "context_budget"
+  end
+
   test "budgets stop forwarding, count exact Pi requests and retain endpoint errors", %{
     prefix: prefix
   } do

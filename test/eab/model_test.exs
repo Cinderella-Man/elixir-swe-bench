@@ -156,6 +156,54 @@ defmodule Eab.ModelTest do
     end
   end
 
+  test "a refused request keeps the server's reason, and a full context is told apart" do
+    # Strata's answer when a prompt leaves less room than an answer needs (seen 2026-12-07).
+    full = %{
+      "type" => "error",
+      "error" => %{
+        "type" => "invalid_request_error",
+        "message" =>
+          "prompt is too long: 261407 tokens > 260088 maximum; request exceeds the context window"
+      }
+    }
+
+    Application.put_env(:eab, :http_request, fn _ ->
+      {:ok, %{status: 400, body: Jason.encode!(full)}}
+    end)
+
+    error =
+      assert_raise Eab.Model.ContextFull, fn ->
+        Model.stream(endpoint("strata"), "secret", %{"stream" => true})
+      end
+
+    assert error.message =~ "Endpoint /v1/messages returned HTTP 400: "
+    assert error.message =~ "prompt is too long: 261407 tokens"
+
+    # llama.cpp names its own error type.
+    Application.put_env(:eab, :http_request, fn _ ->
+      {:ok,
+       %{
+         status: 400,
+         body: %{"error" => %{"code" => 400, "type" => "exceed_context_size_error"}}
+       }}
+    end)
+
+    assert_raise Eab.Model.ContextFull, fn -> Model.stream(endpoint(), "", %{}) end
+
+    # Any other refusal is an error that says why, without the key.
+    Application.put_env(:eab, :http_request, fn _ ->
+      {:ok, %{status: 400, body: %{"error" => %{"message" => "unknown field secret"}}}}
+    end)
+
+    error = assert_raise RuntimeError, fn -> Model.count(endpoint("strata"), "secret", %{}) end
+    assert error.message =~ "Endpoint /v1/messages/count_tokens returned HTTP 400: "
+    assert error.message =~ "unknown field [REDACTED]"
+
+    Application.put_env(:eab, :http_request, fn _ -> {:ok, %{status: 500, body: ""}} end)
+    error = assert_raise RuntimeError, fn -> Model.stream(endpoint(), "", %{}) end
+    assert error.message == "Endpoint /v1/chat/completions returned HTTP 500"
+  end
+
   test "discovery is non-generating and redacts credentials from returned metadata" do
     parent = self()
 
@@ -360,7 +408,7 @@ defmodule Eab.ModelTest do
       {:ok, %{status: 503, body: "Unavailable"}}
     end)
 
-    assert_raise RuntimeError, "Endpoint /props returned HTTP 503", fn ->
+    assert_raise RuntimeError, "Endpoint /props returned HTTP 503: Unavailable", fn ->
       Model.http("http://fixture", "", :get, "/props")
     end
 
