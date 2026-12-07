@@ -1,0 +1,1012 @@
+diff --git a/docs/features/cache-warming/proactive-warming.md b/docs/features/cache-warming/proactive-warming.md
+index 3e10aa7..bd4d652 100644
+--- a/docs/features/cache-warming/proactive-warming.md
++++ b/docs/features/cache-warming/proactive-warming.md
+@@ -22,7 +22,7 @@ Cachex.start_link(:my_cache, [
+ ])
+ ```
+ 
+-These are the only two fields in a `warmer()` record; a `:module` tag to define the module, and a `:state` field to define the state to be provided to the warmer (used later). The state in this case is a connection handle to our database, since we'll need that for queries we're trying to warm. All that remains is to implement our `DatabaseWarmer` module which implements the warmer behaviour:
++These are the only two fields in a `warmer()` record; a `:module` tag to define the module, and a `:state` field to define the state to be provided to the warmer (used later). There is also an optional `:name` field, discussed below. The state in this case is a connection handle to our database, since we'll need that for queries we're trying to warm. All that remains is to implement our `DatabaseWarmer` module which implements the warmer behaviour:
+ 
+ ```elixir
+ defmodule MyProject.DatabaseWarmer do
+@@ -115,3 +115,49 @@ end
+ Using the same amount of database calls, on the same frequency, we have not only populated `"/api/v1/packages"` to return the list of packages, but we have also populated the entire API `"/api/v1/packages/{id}"` to return the single package referenced in the path. This is a much more optimized solution for this type of caching, as you can explode out your key writes with a single cache action, and no extra database requests.
+ 
+ Obviously, these warmers can only be used if you know what types of data you're expecting to be cached. If you're dealing with seeded data (i.e. from a user), you probably can't use warmers, and should be looking at fallbacks instead. You must also consider how relevant the data is that you're caching; if you only care about it for a short period of time, you likely don't want a warmer as they run for the lifetime of the cache.
++
++## Warmer Names
++
++By default, a warmer process is left unnamed, which means that a single warmer module can back several warmers - both within one cache, and across caches running at the same time. If you need to address a warmer process directly (for example `Process.whereis/1` or `send/2`), you can give it a name via the optional `:name` field:
++
++```elixir
++# for warmer()
++import Cachex.Spec
++
++# define the cache with two named warmers sharing one module
++Cachex.start_link(:users, [
++  warmers: [
++    warmer(module: MyProject.DatabaseWarmer, name: :primary, state: primary_connection),
++    warmer(module: MyProject.DatabaseWarmer, name: :replica, state: replica_connection)
++  ]
++])
++```
++
++A name must be an atom (or left out entirely, which means the warmer is unnamed). A named warmer's process is registered under its name for the lifetime of the cache, and each warmer keeps its own `:state`. Names must be unique within a cache; starting a cache with an invalid warmer name, or with two warmers sharing an identity (a name, or the module of an unnamed warmer), will return `{ :error, :invalid_warmer }` and start nothing.
++
++Startup warming applies to named warmers as well: a warmer with `async: false` (the default) has finished its first run before `Cachex.start_link/2` returns, whereas an `async: true` warmer runs in the background. Periodic re-warming on each warmer's `interval/0` is unchanged.
++
++## Manual Warming
++
++Warmers can be triggered manually via `Cachex.warm/2`, which returns `{ :ok, list }` where the list contains the name of each named warmer and the module of each unnamed warmer which was triggered - in the order the warmers were configured on the cache:
++
++```elixir
++Cachex.warm(:users)
++#=> { :ok, [:primary, :replica] }
++
++# only warm the replica warmer, by name
++Cachex.warm(:users, only: [:replica])
++#=> { :ok, [:replica] }
++
++# only warm warmers built from a module (named or not)
++Cachex.warm(:users, only: [MyProject.DatabaseWarmer])
++#=> { :ok, [:primary, :replica] }
++
++# wait for the selected warmers to finish their runs
++Cachex.warm(:users, only: [:replica], wait: true)
++#=> { :ok, [:replica] }
++```
++
++An `:only` entry selects a warmer by name if it matches a warmer's name, and selects every warmer built from it if it matches a module. Entries which match no warmer are ignored. The legacy `:modules` option is still accepted and behaves identically, with `:only` taking precedence when both are provided.
++
++By default, warming is triggered asynchronously and the call returns immediately. When `wait: true` is provided, the call will not return until every selected warmer has finished its run and written its values into the cache - so a read straight after the call will see the warmed values. If a warmer crashes whilst being waited on, the failure is passed through to the caller.
+diff --git a/lib/cachex.ex b/lib/cachex.ex
+index cfa7700..4460902 100644
+--- a/lib/cachex.ex
++++ b/lib/cachex.ex
+@@ -307,8 +307,9 @@ defmodule Cachex do
+          {:ok, true} <- ensure_started(),
+          {:ok, true} <- ensure_unused(name),
+          {:ok, cache} <- setup_env(name, options),
+-         {:ok, pid} = Supervisor.start_link(__MODULE__, cache, name: name),
+-         {:ok, link} = Informant.link(cache),
++         {:ok, true} <- ensure_warmer_names(cache),
++         {:ok, pid} <- Supervisor.start_link(__MODULE__, cache, name: name),
++         {:ok, link} <- Informant.link(cache),
+          ^link <- Overseer.update(name, link) do
+       _ = run_warmers(cache)
+       {:ok, pid}
+@@ -1366,27 +1367,53 @@ defmodule Cachex do
+ 
+   This allows for manual warming of a cache in situations where
+   you already know the backing state has been updated. The return
+-  value of this function will contain the list of modules which
+-  were warmed as a result of this call.
++  value of this function will contain the list of warmer names (for
++  named warmers) and modules (for unnamed warmers) which were warmed
++  as a result of this call, in the order the warmers were configured
++  on the cache.
+ 
+   ## Options
+ 
++    * `:only`
++
++      An optional list of warmer names and/or modules to warm, acting as a
++      whitelist. An entry which is the name of a warmer will select that
++      warmer, and an entry which is a module will select every warmer built
++      from that module. Entries which match no warmer are ignored. The
++      default behaviour of this function is to trigger warming in all
++      warmers associated with the cache.
++
+     * `:modules`
+ 
+-      An optional list of modules to warm, acting as a whitelist. The default
+-      behaviour of this function is to trigger warming in all modules.
++      A legacy alias for `:only`, which behaves identically. If both are
++      provided, `:only` takes precedence.
++
++    * `:wait`
++
++      Whether the call should wait for the selected warmers to finish their
++      run before returning. This defaults to `false`, meaning that warming
++      is triggered and the call returns immediately. When set to `true`, the
++      call will only return once every selected warmer has finished running
++      and written its values into the cache; if a warmer crashes whilst
++      being waited on, the failure is passed through to the caller.
+ 
+   ## Examples
+ 
+       iex> Cachex.warm(:my_cache)
+       { :ok, [MyWarmer] }
+ 
++      iex> Cachex.warm(:my_cache, only: [MyWarmer])
++      { :ok, [MyWarmer] }
++
+       iex> Cachex.warm(:my_cache, modules: [MyWarmer])
+       { :ok, [MyWarmer] }
+ 
+       iex> Cachex.warm(:my_cache, modules: [])
+       { :ok, [] }
+ 
++      iex> Cachex.warm(:my_cache, only: [:my_warmer], wait: true)
++      { :ok, [:my_warmer] }
++
+   """
+   @spec warm(cache, Keyword.t()) :: {status, [atom()]}
+   def warm(cache, options \\ []),
+@@ -1418,6 +1445,30 @@ defmodule Cachex do
+     end
+   end
+ 
++  # Determines if any warmer names are already in use.
++  #
++  # Named warmers register themselves under their name when the cache starts,
++  # so if a name is already registered by another process the cache would fail
++  # to start inside the supervision tree. To avoid this, we check up front and
++  # return an error instead (as with any registered process name clash).
++  defp ensure_warmer_names(cache(warmers: warmers)) do
++    case Enum.find_value(warmers, &warmer_name_clash/1) do
++      nil -> {:ok, true}
++      error -> error
++    end
++  end
++
++  # Returns an error if the provided warmer's name is already registered.
++  defp warmer_name_clash(warmer(name: nil)),
++    do: nil
++
++  defp warmer_name_clash(warmer(name: name)) do
++    case Process.whereis(name) do
++      nil -> nil
++      pid -> {:error, {:already_started, pid}}
++    end
++  end
++
+   # Configures the environment for a new cache.
+   #
+   # This will first parse all provided options into a cache record, if
+@@ -1446,15 +1497,15 @@ defmodule Cachex do
+   # Run warmers on cache startup
+   #
+   # This will find the cache's warmer pids by getting the children from the
+-  # Incubator server, matching those pids to the warmer by module, and then
+-  # executing the warmer based on the warmer's `async` attribute
++  # Incubator server, matching those pids to the warmer by identity (the name
++  # of a named warmer, or the module of an unnamed warmer), and then executing
++  # the warmer based on the warmer's `async` attribute
+   defp run_warmers(cache(warmers: warmers) = cache) do
+-    parent = Services.locate(cache, Services.Incubator)
+-    children = if parent, do: Supervisor.which_children(parent), else: []
+-    warmer_map = Map.new(children, fn {mod, pid, _, _} -> {mod, pid} end)
++    warmer_map = Services.warmers(cache)
+ 
+-    for warmer(module: module, async: async) <- warmers,
+-        pid = warmer_map[module] do
++    for warmer(name: name, module: module, async: async) <- warmers,
++        pid = Map.get(warmer_map, name || module),
++        is_pid(pid) do
+       if async do
+         send(pid, :cachex_warmer)
+       else
+diff --git a/lib/cachex/actions/warm.ex b/lib/cachex/actions/warm.ex
+index b1f6471..9ccba5a 100644
+--- a/lib/cachex/actions/warm.ex
++++ b/lib/cachex/actions/warm.ex
+@@ -7,6 +7,9 @@ defmodule Cachex.Actions.Warm do
+   # immediately refresh your warmed entries.
+   import Cachex.Spec
+ 
++  # add some aliases
++  alias Cachex.Services
++
+   ##############
+   # Public API #
+   ##############
+@@ -14,22 +17,83 @@ defmodule Cachex.Actions.Warm do
+   @doc """
+   Triggers a manual warming in a cache.
+ 
+-  The warmers are fetched back out of the supervision tree, by calling out
+-  to our services module. This allows us to avoid having to track any special
+-  state in order to support manual warming.
++  The warmer processes are located via the Incubator service of the cache,
++  which allows us to avoid having to track any special state in order to
++  support manual warming (and works for both named and unnamed warmers).
++
++  You can provide an `:only` option to restrict the warming to a specific
++  set of warmer names and/or modules. Each entry which is a warmer name will
++  select that warmer, and each entry which is a module will select every
++  warmer built from that module. Entries which match no warmer are ignored.
++  The `:modules` option is still accepted as an alias of `:only`, with
++  `:only` taking precedence when both are provided.
+ 
+-  You can provide a `:modules` option to restrict the warming to a specific
+-  set of warmer modules. The list of modules which had a warming triggered will
+-  be returned in the result of this call.
++  By default the call returns immediately after triggering the warmers; if
++  the `:wait` option is set to true, the call will not return until every
++  selected warmer has finished its run (including writing any values it
++  returned into the cache).
++
++  The list of warmer names (for named warmers) and modules (for unnamed
++  warmers) which had a warming triggered will be returned in the order the
++  warmers were configured on the cache.
+   """
+-  def execute(cache(warmers: warmers), options) do
+-    mods = Keyword.get(options, :modules, nil)
++  def execute(cache(warmers: warmers) = cache, options) do
++    # pull the warmer selection; :only takes precedence over :modules
++    selected =
++      case Keyword.get(options, :only) || Keyword.get(options, :modules) do
++        nil -> nil
++        val -> List.wrap(val)
++      end
++
++    wait = Keyword.get(options, :wait, false)
++
++    # locate the pids of our warmer processes, keyed by identity
++    pids = Services.warmers(cache)
+ 
+     handlers =
+-      for warmer(module: mod) <- warmers, mods == nil or mod in mods do
+-        send(mod, :cachex_warmer) && mod
++      for warmer(name: name, module: mod) <- warmers,
++          selected?(name, mod, selected) do
++        # trigger the warmer, blocking if the caller asked us to wait
++        trigger(Map.get(pids, name || mod), wait)
++
++        # named warmers report by name, unnamed warmers by module
++        name || mod
+       end
+ 
+     {:ok, handlers}
+   end
++
++  ###############
++  # Private API #
++  ###############
++
++  # Determines whether a warmer matches the provided selection.
++  #
++  # A nil selection means every warmer is selected. An entry matching the
++  # module of a warmer will select it regardless of naming; an entry will
++  # only match the name of a warmer which actually has one.
++  defp selected?(_name, _module, nil),
++    do: true
++
++  defp selected?(name, module, selected) do
++    Enum.any?(selected, fn entry ->
++      entry == module or (name != nil and entry == name)
++    end)
++  end
++
++  # Triggers a warmer to run, waiting for completion if requested.
++  #
++  # If the warmer process is not currently running (or is restarting) there
++  # is nothing to trigger, so this is a no-op. Waiting is done via a call to
++  # the warmer, which will only return once the warmer has finished executing
++  # and writing its values into the cache. If the warmer crashes whilst being
++  # waited on, the failure is passed through to the caller.
++  defp trigger(pid, _wait) when not is_pid(pid),
++    do: nil
++
++  defp trigger(pid, false),
++    do: send(pid, :cachex_warmer)
++
++  defp trigger(pid, true),
++    do: GenServer.call(pid, :cachex_warmer, :infinity)
+ end
+diff --git a/lib/cachex/options.ex b/lib/cachex/options.ex
+index c145a43..e05a85d 100644
+--- a/lib/cachex/options.ex
++++ b/lib/cachex/options.ex
+@@ -337,7 +337,9 @@ defmodule Cachex.Options do
+   #
+   # This will return a list of warmer records to be associated to the
+   # cache at startup in the incubator service. All warmer records are
+-  # passed through validation beforehand in order to ensure correctness.
++  # passed through validation beforehand in order to ensure correctness,
++  # and each warmer must have a unique identity within the cache (the
++  # name of a named warmer, or the module of an unnamed warmer).
+   defp parse_type(:warmers, cache, options) do
+     # pull warmers
+     warmers =
+@@ -345,8 +347,8 @@ defmodule Cachex.Options do
+       |> Keyword.get(:warmers, [])
+       |> List.wrap()
+ 
+-    # validation of all warmer records
+-    case validated?(warmers, :warmer) do
++    # validation of all warmer records and their identities
++    case validated?(warmers, :warmer) and unique_identities?(warmers) do
+       false -> error(:invalid_warmer)
+       true -> cache(cache, warmers: warmers)
+     end
+@@ -358,4 +360,20 @@ defmodule Cachex.Options do
+   # are validated using the specification validation for the given type.
+   defp validated?(enum, type),
+     do: Enum.all?(enum, &Validator.valid?(type, &1))
++
++  # Validates that all warmers in a cache have unique identities.
++  #
++  # A warmer is identified by its name if named, and by its module if
++  # unnamed. This ensures that no two warmers share an identity, no
++  # matter how they're defined.
++  defp unique_identities?(warmers) do
++    identities =
++      Enum.map(warmers, fn
++        warmer(name: nil, module: module) -> module
++        warmer(name: name, module: _module) -> name
++        _invalid -> nil
++      end)
++
++    length(Enum.uniq(identities)) == length(identities)
++  end
+ end
+diff --git a/lib/cachex/services.ex b/lib/cachex/services.ex
+index 1f3815c..ab491c2 100644
+--- a/lib/cachex/services.ex
++++ b/lib/cachex/services.ex
+@@ -86,6 +86,27 @@ defmodule Cachex.Services do
+     |> Enum.filter(&service?/1)
+   end
+ 
++  @doc """
++  Retrieves a map of warmer identities to their running process.
++
++  A warmer is identified by its name if named, and by its module if unnamed.
++  The pids are located by looking up the children of the Incubator service for
++  the provided cache, so this will return an empty map if there are no warmers
++  attached to the cache.
++  """
++  @spec warmers(Cachex.Spec.cache()) :: %{optional(atom) => pid | nil}
++  def warmers(cache() = cache) do
++    case locate(cache, Services.Incubator) do
++      nil ->
++        %{}
++
++      parent ->
++        Map.new(Supervisor.which_children(parent), fn {id, pid, _tag, _id2} ->
++          {id, if(is_pid(pid), do: pid)}
++        end)
++    end
++  end
++
+   ###############
+   # Private API #
+   ###############
+diff --git a/lib/cachex/services/incubator.ex b/lib/cachex/services/incubator.ex
+index 3454c82..f30b5e8 100644
+--- a/lib/cachex/services/incubator.ex
++++ b/lib/cachex/services/incubator.ex
+@@ -33,10 +33,19 @@ defmodule Cachex.Services.Incubator do
+   # Private API #
+   ###############
+ 
+-  # Generates a Supervisor specification for a hook.
+-  defp spec(warmer(module: module) = warmer, cache),
+-    do: %{
+-      id: module,
+-      start: {GenServer, :start_link, [module, {cache, warmer}, [name: module]]}
++  # Generates a Supervisor specification for a warmer.
++  #
++  # A warmer is identified by its name if named, and by its module if
++  # unnamed. Named warmers are registered under their name, whereas
++  # unnamed warmers are left anonymous so that the same module can back
++  # several warmers (and be shared across caches).
++  defp spec(warmer(module: module, name: name) = warmer, cache) do
++    id = name || module
++    opts = (name && [name: name]) || []
++
++    %{
++      id: id,
++      start: {GenServer, :start_link, [module, {cache, warmer}, opts]}
+     }
++  end
+ end
+diff --git a/lib/cachex/services/steward.ex b/lib/cachex/services/steward.ex
+index 439314e..f8bd2ce 100644
+--- a/lib/cachex/services/steward.ex
++++ b/lib/cachex/services/steward.ex
+@@ -12,6 +12,9 @@ defmodule Cachex.Services.Steward do
+   """
+   import Cachex.Spec
+ 
++  # add some aliases
++  alias Cachex.Services
++
+   # recognised
+   @provisions [
+     :cache
+@@ -34,10 +37,11 @@ defmodule Cachex.Services.Steward do
+     cache(warmers: warmers) = cache
+ 
+     provisioned =
+-      warmers
+-      |> Enum.concat(pre_hooks)
+-      |> Enum.concat(post_hooks)
+-      |> Enum.map(&map_names/1)
++      Enum.concat([
++        warmers(warmers, cache),
++        Enum.map(pre_hooks, &map_names/1),
++        Enum.map(post_hooks, &map_names/1)
++      ])
+ 
+     for {name, mod} <- provisioned, key in mod.provisions() do
+       send(name, {:cachex_provision, provision})
+@@ -48,11 +52,25 @@ defmodule Cachex.Services.Steward do
+   # Private API #
+   ##############
+ 
++  # Maps a list of warmers into name/module tuples.
++  #
++  # Named warmers are registered under their name, so they can be sent to
++  # directly. Unnamed warmers are anonymous, so their pid is looked up from
++  # the children of the Incubator service for the cache; if the warmer is
++  # not currently running it's skipped entirely.
++  defp warmers(warmers, cache) do
++    pids = Services.warmers(cache)
++
++    for warmer(name: name, module: module) <- warmers do
++      case name || Map.get(pids, module) do
++        nil -> []
++        target -> [{target, module}]
++      end
++    end
++    |> Enum.concat()
++  end
++
+   # Map a hook into the name and module tuple
+   defp map_names(hook(name: name, module: module)),
+     do: {name, module}
+-
+-  # Map a warmer into the name and module tuple
+-  defp map_names(warmer(module: module)),
+-    do: {module, module}
+ end
+diff --git a/lib/cachex/spec.ex b/lib/cachex/spec.ex
+index 003a2b0..2c86c04 100644
+--- a/lib/cachex/spec.ex
++++ b/lib/cachex/spec.ex
+@@ -102,7 +102,8 @@ defmodule Cachex.Spec do
+           record(:warmer,
+             module: atom,
+             state: any,
+-            async: boolean
++            async: boolean,
++            name: atom | nil
+           )
+ 
+   ###########
+@@ -255,11 +256,17 @@ defmodule Cachex.Spec do
+   associated with `Cachex.Warmer`. A state can also be provided, which will be passed
+   to the execution callback of the provided module (which defaults to `nil`). An async
+   flag determines if initial warmup will run asynchronously cache startup.
++
++  A name can also be provided to register the warmer process under a specific atom,
++  allowing several warmers to be built from the same module within one cache (each
++  with a different name and state). If no name is provided, the warmer process is
++  left unnamed and is only reachable via the cache itself.
+   """
+   defrecord :warmer,
+     module: nil,
+     state: nil,
+-    async: false
++    async: false,
++    name: nil
+ 
+   ###############
+   # Record Docs #
+diff --git a/lib/cachex/spec/validator.ex b/lib/cachex/spec/validator.ex
+index 6f76c86..5bf0296 100644
+--- a/lib/cachex/spec/validator.ex
++++ b/lib/cachex/spec/validator.ex
+@@ -134,12 +134,15 @@ defmodule Cachex.Spec.Validator do
+   # Validates a warmer specification record.
+   #
+   # This will validate that the provided module correctly implements
+-  # the behaviour of `Cachex.Warmer` via function checking.
+-  def valid?(:warmer, warmer(module: module)) do
++  # the behaviour of `Cachex.Warmer` via function checking. The name
++  # of the warmer (if provided) must be an atom, or nil if the warmer
++  # should be left unnamed.
++  def valid?(:warmer, warmer(module: module, name: name)) do
+     check1 = behaviour?(module, Cachex.Warmer)
+     check2 = check1 and {:interval, 0} in module.__info__(:functions)
+     check3 = check2 and {:execute, 1} in module.__info__(:functions)
+-    check3
++    check4 = check3 and nillable?(name, &is_atom/1)
++    check4
+   end
+ 
+   # Catch-all for invalid records.
+diff --git a/test/cachex/named_warmer_test.exs b/test/cachex/named_warmer_test.exs
+new file mode 100644
+index 0000000..f695bcf
+--- /dev/null
++++ b/test/cachex/named_warmer_test.exs
+@@ -0,0 +1,483 @@
++defmodule Cachex.NamedWarmerTest do
++  use CachexCase
++
++  # Warmer modules used throughout these tests. The state warmer writes its
++  # state back as a key/value pair, so each warmer can be verified in isolation.
++  Helper.create_warmer(:named_state_warmer, :timer.hours(1), fn state ->
++    {:ok, [{state, state}]}
++  end)
++
++  # A slow warmer used to verify that waiting on warming blocks until the
++  # warmer has finished running and writing its values.
++  Helper.create_warmer(:named_slow_warmer, :timer.hours(1), fn _ ->
++    :timer.sleep(250)
++    {:ok, [{:slow_key, :slow_value}]}
++  end)
++
++  # A slower warmer used to verify that asynchronous warmers do not block
++  # cache startup.
++  Helper.create_warmer(:named_async_warmer, :timer.hours(1), fn _ ->
++    :timer.sleep(1000)
++    {:ok, [{:async_key, :async_value}]}
++  end)
++
++  # A warmer which only crashes when its state asks it to.
++  Helper.create_warmer(:named_crash_warmer, :timer.hours(1), fn state ->
++    case state do
++      :crash -> :erlang.error(:boom)
++      _ -> {:ok, [{:crash_key, :crash_value}]}
++    end
++  end)
++
++  # Builds a warmer specification with an optional name at runtime.
++  #
++  # The name is attached dynamically (rather than via the `warmer/1` macro)
++  # so that this file compiles against a warmer record without a name field.
++  defp warmer_spec(module, opts) do
++    record =
++      warmer(
++        module: module,
++        state: opts[:state],
++        async: Keyword.get(opts, :async, false)
++      )
++
++    case tuple_size(record) do
++      # warmer records without a name field
++      4 -> Tuple.append(record, opts[:name])
++      # warmer records with a name field
++      5 -> put_elem(record, 4, opts[:name])
++    end
++  end
++
++  # This test covers running several warmers built from the same module inside
++  # one cache, with each warmer keeping its own state and warming once at
++  # startup (before start_link returns).
++  test "running several warmers from one module" do
++    cache =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_state_warmer, name: :primary, state: :primary),
++          warmer_spec(:named_state_warmer, name: :replica, state: :replica),
++          warmer(module: :named_state_warmer, state: :unnamed)
++        ]
++      )
++
++    # all three warmers ran at startup, each with their own state
++    assert Cachex.get!(cache, :primary) == :primary
++    assert Cachex.get!(cache, :replica) == :replica
++    assert Cachex.get!(cache, :unnamed) == :unnamed
++  end
++
++  # This test ensures a named warmer is registered under its name, whereas an
++  # unnamed warmer is no longer registered under its module name (so one module
++  # can back several warmers).
++  test "registering named warmers by name" do
++    Helper.create_cache(
++      warmers: [
++        warmer_spec(:named_state_warmer,
++          name: :registered_warmer,
++          state: :registered
++        ),
++        warmer(module: :named_state_warmer, state: :anonymous)
++      ]
++    )
++
++    # the named warmer is registered under its name
++    assert is_pid(Process.whereis(:registered_warmer))
++
++    # the unnamed warmer is not registered under its module
++    refute Process.whereis(:named_state_warmer)
++  end
++
++  # This test ensures the same unnamed warmer module can back warmers in
++  # several caches running at the same time.
++  test "sharing an unnamed warmer module across caches" do
++    cache1 =
++      Helper.create_cache(
++        warmers: [warmer(module: :named_state_warmer, state: :one)]
++      )
++
++    cache2 =
++      Helper.create_cache(
++        warmers: [warmer(module: :named_state_warmer, state: :two)]
++      )
++
++    # both caches were warmed by their own warmer instance
++    assert Cachex.get!(cache1, :one) == :one
++    assert Cachex.get!(cache2, :two) == :two
++  end
++
++  # This test ensures that a warmer with async: true warms in the background
++  # rather than blocking cache startup, named or not.
++  test "warming named warmers asynchronously at startup" do
++    cache =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_async_warmer, name: :slow_named, async: true)
++        ]
++      )
++
++    # the warmer is still running, so nothing has been warmed yet
++    assert Cachex.get!(cache, :async_key) == nil
++
++    # eventually the warmer completes in the background
++    Helper.poll(5000, :async_value, fn -> Cachex.get!(cache, :async_key) end)
++  end
++
++  # This test covers the return value of manual warming: one entry per warmer,
++  # in the order the warmers were configured, with named warmers reported by
++  # name and unnamed warmers by module.
++  test "returning warmers in configuration order" do
++    cache =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_state_warmer, name: :second, state: :s2),
++          warmer(module: :named_state_warmer, state: :s3),
++          warmer_spec(:named_state_warmer, name: :first, state: :s1)
++        ]
++      )
++
++    # all warmers are reported in configuration order
++    assert Cachex.warm(cache) == {:ok, [:second, :named_state_warmer, :first]}
++
++    # a single warmer is reported on its own
++    assert Cachex.warm(cache, only: [:first]) == {:ok, [:first]}
++
++    assert Cachex.warm(cache, only: [:named_state_warmer]) ==
++             {:ok, [:second, :named_state_warmer, :first]}
++  end
++
++  # This test covers selecting warmers via the :only option, using both names
++  # and modules, with entries matching nothing being ignored and warmers
++  # matched multiple times only being triggered once.
++  test "warming only selected warmers" do
++    cache =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_state_warmer, name: :primary, state: :p),
++          warmer_spec(:named_state_warmer, name: :replica, state: :r),
++          warmer(module: :named_state_warmer, state: :u)
++        ]
++      )
++
++    # clear out the warmed values
++    Cachex.clear!(cache)
++
++    # warm by name
++    assert Cachex.warm(cache, only: [:replica]) == {:ok, [:replica]}
++    Helper.poll(5000, :r, fn -> Cachex.get!(cache, :r) end)
++    assert Cachex.get!(cache, :p) == nil
++    assert Cachex.get!(cache, :u) == nil
++
++    # warm by module (selects every warmer built from it, named or not)
++    Cachex.clear!(cache)
++
++    assert Cachex.warm(cache, only: [:named_state_warmer]) ==
++             {:ok, [:primary, :replica, :named_state_warmer]}
++
++    Helper.poll(5000, :p, fn -> Cachex.get!(cache, :p) end)
++    Helper.poll(5000, :r, fn -> Cachex.get!(cache, :r) end)
++    Helper.poll(5000, :u, fn -> Cachex.get!(cache, :u) end)
++
++    # a warmer matched by both its name and its module is only triggered once
++    Cachex.clear!(cache)
++
++    assert Cachex.warm(cache, only: [:primary, :named_state_warmer]) ==
++             {:ok, [:primary, :replica, :named_state_warmer]}
++
++    # wait for the triggered warming to settle before moving on
++    Helper.poll(5000, :p, fn -> Cachex.get!(cache, :p) end)
++    Helper.poll(5000, :r, fn -> Cachex.get!(cache, :r) end)
++    Helper.poll(5000, :u, fn -> Cachex.get!(cache, :u) end)
++
++    # entries matching nothing are ignored
++    Cachex.clear!(cache)
++
++    assert Cachex.warm(cache, only: [:no_such_warmer, NotAModule]) == {:ok, []}
++    assert Cachex.warm(cache, only: []) == {:ok, []}
++
++    # nothing was warmed back
++    assert Cachex.empty?(cache) == {:ok, true}
++  end
++
++  # This test ensures the :modules option still works as an alias of :only,
++  # with :only taking precedence when both are provided.
++  test "warming via the modules alias" do
++    cache =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_state_warmer, name: :alias_name, state: :alias)
++        ]
++      )
++
++    Cachex.clear!(cache)
++
++    # the legacy option still selects the warmer
++    assert Cachex.warm(cache, modules: [:alias_name]) == {:ok, [:alias_name]}
++    Helper.poll(5000, :alias, fn -> Cachex.get!(cache, :alias) end)
++
++    # :only takes precedence over :modules
++    Cachex.clear!(cache)
++
++    assert Cachex.warm(cache, only: [], modules: [:alias_name]) == {:ok, []}
++    assert Cachex.empty?(cache) == {:ok, true}
++  end
++
++  # This test ensures that wait: true doesn't return until the warmer has
++  # finished its run and written its values into the cache.
++  test "waiting for warming to finish" do
++    cache = Helper.create_cache(warmers: [warmer(module: :named_slow_warmer)])
++    Cachex.clear!(cache)
++
++    # the call returns only once the values are written
++    assert Cachex.warm(cache, wait: true) == {:ok, [:named_slow_warmer]}
++    assert Cachex.get!(cache, :slow_key) == :slow_value
++
++    # waiting combines with only:, and waits for every selected warmer
++    Cachex.clear!(cache)
++
++    named =
++      Helper.create_cache(
++        warmers: [
++          warmer_spec(:named_slow_warmer, name: :slow_one),
++          warmer_spec(:named_slow_warmer, name: :slow_two)
++        ]
++      )
++
++    Cachex.clear!(named)
++
++    assert Cachex.warm(named, only: [:slow_two], wait: true) ==
++             {:ok, [:slow_two]}
++
++    assert Cachex.get!(named, :slow_key) == :slow_value
++
++    # nothing is selected, so nothing is waited for
++    assert Cachex.warm(named, only: [], wait: true) == {:ok, []}
++  end
++
++  # This test ensures a cache without warmers can be warmed manually,
++  # with or without waiting.
++  test "warming a cache without warmers" do
++    cache = Helper.create_cache()
++
++    assert Cachex.warm(cache) == {:ok, []}
++    assert Cachex.warm(cache, wait: true) == {:ok, []}
++  end
++
++  # This test ensures that if a warmer crashes whilst being waited on, the
++  # failure reaches the caller.
++  test "propagating warmer crashes to waiting callers" do
++    # async warmers crash at startup, so we wait for the restart to settle
++    cache =
++      Helper.create_cache(
++        warmers: [warmer_spec(:named_crash_warmer, state: :crash, async: true)]
++      )
++
++    incubator = incubator_for(cache)
++
++    Helper.poll(5000, true, fn ->
++      case Supervisor.which_children(incubator) do
++        [{_id, pid, _, _}] -> is_pid(pid)
++        _ -> false
++      end
++    end)
++
++    # the crashing warmer reaches the caller as a failure
++    wait_result =
++      try do
++        Cachex.warm(cache, wait: true)
++        :no_exit
++      rescue
++        _e -> :raised
++      catch
++        :exit, _reason -> :exited
++      end
++
++    assert wait_result == :exited
++
++    # the cache itself survives the warmer crash
++    assert Process.whereis(cache) != nil
++  end
++
++  # This test ensures a warmer which crashes and is restarted by the cache
++  # supervisor keeps being reached by manual warming.
++  test "warming after a warmer is restarted" do
++    cache =
++      Helper.create_cache(
++        warmers: [warmer(module: :named_state_warmer, state: :restart)]
++      )
++
++    Cachex.clear!(cache)
++
++    # kill the warmer process; the supervisor will restart it
++    incubator = incubator_for(cache)
++
++    [{_id, warmer_pid, _, _}] = Supervisor.which_children(incubator)
++    Process.exit(warmer_pid, :kill)
++
++    # wait for the supervisor to restart the warmer
++    Helper.poll(5000, true, fn ->
++      case Supervisor.which_children(incubator) do
++        [{_id, pid, _, _}] -> is_pid(pid) and pid != warmer_pid
++        _ -> false
++      end
++    end)
++
++    # the restarted warmer is reached by manual warming
++    assert Cachex.warm(cache, wait: true) == {:ok, [:named_state_warmer]}
++    assert Cachex.get!(cache, :restart) == :restart
++
++    # the restarted warmer is still not registered under its module name
++    refute Process.whereis(:named_state_warmer)
++  end
++
++  # This test ensures warmer names are validated at startup, with invalid
++  # names and duplicate identities returning an error and starting nothing.
++  test "validating warmer names and identities" do
++    # grab a cache name
++    name = Helper.create_name()
++
++    # invalid warmer names are rejected
++    for invalid <- [
++          "db",
++          5,
++          [1],
++          {:global, :db},
++          {:via, Registry, {MyRegistry, :db}}
++        ] do
++      warmers = [warmer_spec(:named_state_warmer, name: invalid)]
++
++      assert Cachex.start_link(name, warmers: warmers) ==
++               {:error, :invalid_warmer}
++    end
++
++    # duplicate names are rejected, even across different modules
++    duplicate_names = [
++      warmer_spec(:named_state_warmer, name: :dupe),
++      warmer_spec(:named_slow_warmer, name: :dupe)
++    ]
++
++    assert Cachex.start_link(name, warmers: duplicate_names) ==
++             {:error, :invalid_warmer}
++
++    # duplicate unnamed modules are rejected
++    duplicate_modules = [
++      warmer(module: :named_state_warmer),
++      warmer(module: :named_state_warmer)
++    ]
++
++    assert Cachex.start_link(name, warmers: duplicate_modules) ==
++             {:error, :invalid_warmer}
++
++    # an unnamed module matching another warmer's name is rejected
++    clashing_identity = [
++      warmer(module: :named_state_warmer),
++      warmer_spec(:named_slow_warmer, name: :named_state_warmer)
++    ]
++
++    assert Cachex.start_link(name, warmers: clashing_identity) ==
++             {:error, :invalid_warmer}
++
++    # none of the failed caches left anything running
++    assert Process.whereis(name) == nil
++    assert Process.whereis(:dupe) == nil
++    assert Process.whereis(:named_state_warmer) == nil
++  end
++
++  # This test ensures that a warmer name already registered by another process
++  # makes the second cache fail to start.
++  test "failing to start a cache with a clashing warmer name" do
++    name1 = Helper.create_name()
++    name2 = Helper.create_name()
++
++    Helper.delete_on_exit(name1)
++
++    # the first cache owns the warmer name
++    {:ok, _pid} =
++      Cachex.start_link(name1,
++        warmers: [warmer_spec(:named_state_warmer, name: :clash)]
++      )
++
++    # the second cache fails to start with the same warmer name
++    parent = self()
++
++    spawn(fn ->
++      Process.flag(:trap_exit, true)
++
++      result =
++        try do
++          Cachex.start_link(name2,
++            warmers: [warmer_spec(:named_slow_warmer, name: :clash)]
++          )
++        rescue
++          _e -> :raised
++        catch
++          :exit, _reason -> :exited
++        end
++
++      send(parent, {:clash_result, result})
++    end)
++
++    wait_for_result()
++
++    # the second cache is not running
++    assert Process.whereis(name2) == nil
++  end
++
++  # This test ensures manual warming is still reported to hooks with its
++  # options and result, and that starting a cache reports no :warm action.
++  test "notifying hooks of manual warming" do
++    # create a test warmer to pass to the cache
++    Helper.create_warmer(:named_hook_warmer, :timer.hours(1), fn _ ->
++      {:ok, [{1, 1}]}
++    end)
++
++    # create a hook to forward messages
++    hook = ForwardHook.create()
++
++    # create a cache instance with a warmer and hook
++    cache =
++      Helper.create_cache(
++        hooks: [hook],
++        warmers: [warmer(module: :named_hook_warmer)]
++      )
++
++    # startup warming is not reported as a :warm action
++    refute_receive({:warm, _}, 100)
++
++    # manual warming is reported with the options and result
++    assert Cachex.warm(cache, only: [:named_hook_warmer], wait: true) ==
++             {:ok, [:named_hook_warmer]}
++
++    assert_receive(
++      {{:warm, [[only: [:named_hook_warmer], wait: true]]},
++       {:ok, [:named_hook_warmer]}}
++    )
++  end
++
++  ###############
++  # Private API #
++  ###############
++
++  # Locates the Incubator supervisor of a cache.
++  defp incubator_for(cache) do
++    cache
++    |> Supervisor.which_children()
++    |> Enum.find(fn {id, _pid, _tag, _mods} ->
++      id == Cachex.Services.Incubator
++    end)
++    |> elem(1)
++  end
++
++  # Waits for the result of a spawned cache start attempt.
++  defp wait_for_result do
++    receive do
++      {:clash_result, result} ->
++        # no particular error value is specified; it just can't start
++        refute match?({:ok, _pid}, result)
++    after
++      5000 ->
++        flunk("the clashing cache start never returned")
++    end
++  end
++end

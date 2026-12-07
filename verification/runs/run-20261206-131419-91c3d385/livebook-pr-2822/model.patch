@@ -1,0 +1,223 @@
+diff --git a/lib/livebook/runtime/evaluator.ex b/lib/livebook/runtime/evaluator.ex
+index 2343b84..2bb9289 100644
+--- a/lib/livebook/runtime/evaluator.ex
++++ b/lib/livebook/runtime/evaluator.ex
+@@ -468,8 +468,21 @@ defmodule Livebook.Runtime.Evaluator do
+           identifiers_used = :unknown
+           identifiers_defined = %{}
+           identifier_definitions = []
+-          # Empty context
+-          new_context = initial_context()
++
++          # A failed evaluation still results in a context, however an
++          # empty one. This way all changes made by the evaluation are
++          # rolled back. Note that we keep the imports and the process
++          # dictionary from before the evaluation, so that subsequent
++          # evaluations can still use them.
++          env =
++            context.env
++            |> Map.replace!(:versioned_vars, %{})
++            |> Map.replace!(:aliases, [])
++            |> Map.replace!(:requires, [])
++            |> Map.replace!(:context_modules, [])
++
++          new_context = %{id: random_long_id(), binding: [], env: env, pdict: context.pdict}
++
+           {new_context, result, identifiers_used, identifiers_defined, identifier_definitions}
+       end
+ 
+diff --git a/test/livebook/runtime/evaluator_test.exs b/test/livebook/runtime/evaluator_test.exs
+index 6d2fe89..b024a39 100644
+--- a/test/livebook/runtime/evaluator_test.exs
++++ b/test/livebook/runtime/evaluator_test.exs
+@@ -362,6 +362,190 @@ defmodule Livebook.Runtime.EvaluatorTest do
+                       metadata()}
+     end
+ 
++    test "in case of an error keeps imports and process dictionary from prior evaluations in the resulting context",
++         %{evaluator: evaluator} do
++      code1 = """
++      x = 1
++      alias Map, as: M
++      require Integer
++      import Integer, only: [is_even: 1]
++      Process.put(:x, 1)
++
++      defmodule Livebook.Runtime.EvaluatorTest.ErrorContext do
++      end
++      """
++
++      code2 = """
++      y = 2
++      alias MapSet, as: M
++      require String
++      import String, only: [upcase: 1]
++      Process.put(:y, 2)
++      Process.put(:added, 1)
++      Process.delete(:x)
++
++      defmodule Livebook.Runtime.EvaluatorTest.ErrorContextFailed do
++      end
++
++      raise \":<"
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2])
++
++      # Everything that the failed evaluation could have changed is rolled back
++      assert context.binding == []
++      assert context.env.aliases == []
++      assert context.env.versioned_vars == %{}
++      assert context.env.context_modules == []
++      assert context.env.requires == [Application, Kernel]
++
++      # Imports and process dictionary from before the failed evaluation are kept
++      assert Keyword.keys(context.env.functions) == [Kernel]
++      assert Keyword.keys(context.env.macros) == [Integer, Kernel]
++      assert context.pdict == %{x: 1}
++    end
++
++    test "in case of an error uses the resulting context with prior imports and process dictionary for subsequent evaluations",
++         %{evaluator: evaluator} do
++      code1 = """
++      import Integer, only: [is_even: 1]
++      Process.put(:x, 1)
++      """
++
++      code2 = """
++      raise \":<"
++      """
++
++      code3 = """
++      [is_even(2), Process.get(:x)]
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      # The failed evaluation is the only parent, the imports and process
++      # dictionary from the earlier evaluation are still available
++      Evaluator.evaluate_code(evaluator, :elixir, code3, :code_3, [:code_2])
++
++      expected = "[\e[35mtrue\e[0m, " <> ansi_number(1) <> "]"
++
++      assert_receive {:runtime_evaluation_response, :code_3, terminal_text(^expected), metadata()}
++    end
++
++    test "a failed evaluation does not affect subsequent evaluations",
++         %{evaluator: evaluator} do
++      code1 = """
++      x = 1
++      alias Map, as: M
++      require Integer
++      import Integer, only: [is_even: 1]
++      Process.put(:kept, 1)
++      Process.put(:deleted, 1)
++
++      defmodule Livebook.Runtime.EvaluatorTest.Rollback.Kept do
++      end
++      """
++
++      code2 = """
++      x = 2
++      alias MapSet, as: M
++      require String
++      import String, only: [upcase: 1]
++      Process.put(:kept, 2)
++      Process.put(:added, 1)
++      Process.delete(:deleted)
++
++      defmodule Livebook.Runtime.EvaluatorTest.Rollback.Failed do
++      end
++
++      raise \":<"
++      """
++
++      code3 = """
++      defmodule Livebook.Runtime.EvaluatorTest.Rollback.Failed do
++      end
++
++      alias_ok = if M.keys(%{a: 1}) == [:a], do: 1, else: 0
++      import_ok = if Integer.is_even(2) and is_even(4), do: 1, else: 0
++
++      [x, alias_ok, import_ok, Process.get(:kept), Process.get(:deleted)]
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      # Modules defined by the failed evaluation are not left loaded
++      refute Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.Rollback.Failed)
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2, :code_1])
++
++      # Sees exactly the evaluation context of the earlier successful evaluations
++      assert context.binding == [x: 1]
++      assert context.env.aliases == [{M, Map}]
++      assert context.env.requires == [Application, Integer, Kernel]
++      assert Keyword.keys(context.env.functions) == [Kernel]
++      assert Keyword.keys(context.env.macros) == [Integer, Kernel]
++      assert context.env.versioned_vars == %{{:x, nil} => 0}
++      assert context.env.context_modules == [Livebook.Runtime.EvaluatorTest.Rollback.Kept]
++      assert context.pdict == %{kept: 1, deleted: 1}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code3, :code_3, [:code_2, :code_1])
++
++      # The module defined by the failed evaluation can be defined again
++      # and all the earlier definitions are in effect
++      one = ansi_number(1)
++      expected = "[#{one}, #{one}, #{one}, #{one}, #{one}]"
++
++      assert_receive {:runtime_evaluation_response, :code_3, terminal_text(^expected), metadata()}
++    end
++
++    test "a failing evaluation does not prevent subsequent evaluations from using earlier imports",
++         %{evaluator: evaluator} do
++      code1 = """
++      import ExUnit.Assertions
++      """
++
++      code2 = """
++      assert false
++      """
++
++      code3 = """
++      assert 1 == 1
++      42
++      """
++
++      Evaluator.evaluate_code(evaluator, :elixir, code1, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code2, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, error(_), metadata()}
++
++      Evaluator.evaluate_code(evaluator, :elixir, code3, :code_3, [:code_2, :code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_3, terminal_text(ansi_number(42)),
++                      metadata()}
++    end
++
+     test "given file option sets it in evaluation environment", %{evaluator: evaluator} do
+       code = """
+       __DIR__

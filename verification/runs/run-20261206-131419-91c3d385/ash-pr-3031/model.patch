@@ -1,0 +1,1123 @@
+diff --git a/lib/ash/error/query/invalid_calculation_argument.ex b/lib/ash/error/query/invalid_calculation_argument.ex
+index 7a77874..bb70688 100644
+--- a/lib/ash/error/query/invalid_calculation_argument.ex
++++ b/lib/ash/error/query/invalid_calculation_argument.ex
+@@ -7,6 +7,14 @@ defmodule Ash.Error.Query.InvalidCalculationArgument do
+ 
+   use Splode.Error, fields: [:calculation, :field, :message, :value], class: :invalid
+ 
++  def message(%{field: nil, calculation: calculation} = error) do
++    """
++    Invalid value provided for calculation arguments in #{calculation}#{do_message(error)}
++
++    #{inspect(error.value)}
++    """
++  end
++
+   def message(error) do
+     """
+     Invalid value provided for calculation argument #{error.field} in #{error.calculation}#{do_message(error)}
+diff --git a/lib/ash/filter/filter.ex b/lib/ash/filter/filter.ex
+index 901ca99..42d68ae 100644
+--- a/lib/ash/filter/filter.ex
++++ b/lib/ash/filter/filter.ex
+@@ -2953,6 +2953,22 @@ defmodule Ash.Filter do
+ 
+   defp aggregate(_, _), do: nil
+ 
++  defp calculation_name(%Ash.Resource.Calculation{name: name}), do: name
++  defp calculation_name(%{name: name}), do: name
++  defp calculation_name(name), do: name
++
++  defp calculation_args?(args) when is_map(args) and not is_struct(args), do: true
++
++  defp calculation_args?(args) when is_list(args) and args != [] do
++    Enum.all?(args, &match?({_, _}, &1))
++  rescue
++    _ -> false
++  end
++
++  defp calculation_args?(args) when is_list(args), do: Keyword.keyword?(args)
++
++  defp calculation_args?(_), do: false
++
+   defp calculation(%{public?: true, resource: resource} = context, calculation)
+        when not is_nil(resource) do
+     Ash.Resource.Info.public_calculation(resource, transform_ref(context, calculation))
+@@ -3256,11 +3272,10 @@ defmodule Ash.Filter do
+           resource_calculation when tuple_size(args) == 2 ->
+             {args, nested_statement} = args
+ 
+-            with {:ok, args} <-
+-                   Ash.Query.validate_calculation_arguments(resource_calculation, args || %{}),
+-                 {:ok, calculation} <-
++            with {:ok, calculation} <-
+                    Calculation.from_resource_calculation(context.resource, resource_calculation,
+-                     args: args
++                     args: args || %{},
++                     allow_expr?: !context[:input?]
+                    ) do
+               calculation = %{calculation | load: calculation.name}
+ 
+@@ -3275,6 +3290,14 @@ defmodule Ash.Filter do
+               {:error, error} ->
+                 {:error, error}
+             end
++
++          resource_calculation ->
++            {:error,
++             Ash.Error.Query.InvalidQuery.exception(
++               field: calculation_name(resource_calculation),
++               message:
++                 "invalid calculation reference: expected a tuple of `{arguments, filter_statement}`, got: #{inspect(args)}"
++             )}
+         end
+ 
+       function_module ->
+@@ -3471,17 +3494,12 @@ defmodule Ash.Filter do
+               end)
+           end
+ 
+-        with {:ok, args} <-
+-               Ash.Query.validate_calculation_arguments(
+-                 resource_calculation,
+-                 input,
+-                 !context[:input?]
+-               ),
+-             {:ok, calculation} <-
++        with {:ok, calculation} <-
+                Calculation.from_resource_calculation(
+                  context.resource,
+                  resource_calculation,
+-                 args: args
++                 args: input,
++                 allow_expr?: !context[:input?]
+                ) do
+           calculation = %{calculation | load: calculation.name}
+ 
+@@ -3874,7 +3892,8 @@ defmodule Ash.Filter do
+   end
+ 
+   defp resolve_call(%Call{name: name, args: args} = call, context) do
+-    could_be_calculation? = Enum.count_until(args, 2) == 1 && Keyword.keyword?(Enum.at(args, 0))
++    could_be_calculation? =
++      Enum.count_until(args, 2) == 1 && calculation_args?(Enum.at(args, 0))
+ 
+     resource =
+       if context.resource do
+@@ -3894,14 +3913,12 @@ defmodule Ash.Filter do
+ 
+     cond do
+       resource_calculation ->
+-        with {:ok, args} <-
+-               Ash.Query.validate_calculation_arguments(
++        with {:ok, calculation} <-
++               Calculation.from_resource_calculation(
++                 context.resource,
+                  resource_calculation,
+-                 Map.new(Enum.at(args, 0) || [])
+-               ),
+-             {:ok, calculation} <-
+-               Calculation.from_resource_calculation(context.resource, resource_calculation,
+-                 args: args
++                 args: Enum.at(args, 0) || %{},
++                 allow_expr?: !context[:input?]
+                ) do
+           {:ok,
+            %Ref{
+diff --git a/lib/ash/query/calculation.ex b/lib/ash/query/calculation.ex
+index 3aafdfb..bf01282 100644
+--- a/lib/ash/query/calculation.ex
++++ b/lib/ash/query/calculation.ex
+@@ -28,7 +28,7 @@ defmodule Ash.Query.Calculation do
+ 
+   @opt_schema [
+     arguments: [
+-      type: :map,
++      type: :any,
+       doc: "Arguments to pass to the calculation",
+       default: %{}
+     ],
+@@ -112,6 +112,7 @@ defmodule Ash.Query.Calculation do
+         opts \\ []
+       ) do
+     with {:ok, opts} <- Opts.validate(opts),
++         {:ok, arguments} <- normalize_calculation_arguments(name, opts.arguments),
+          {:ok, calc_opts} <- Ash.Resource.Calculation.init(module, calc_opts) do
+       authorize? =
+         if :authorize? in opts.__set__ do
+@@ -121,7 +122,7 @@ defmodule Ash.Query.Calculation do
+         end
+ 
+       context = %Ash.Resource.Calculation.Context{
+-        arguments: opts.arguments,
++        arguments: arguments,
+         type: type,
+         constraints: constraints,
+         authorize?: authorize?,
+@@ -155,12 +156,39 @@ defmodule Ash.Query.Calculation do
+     end
+   end
+ 
++  defp normalize_calculation_arguments(name, args) do
++    cond do
++      is_map(args) and not is_struct(args) ->
++        {:ok, args}
++
++      Keyword.keyword?(args) ->
++        {:ok, Map.new(args)}
++
++      is_nil(args) ->
++        {:ok, %{}}
++
++      true ->
++        {:error,
++         Ash.Error.Query.InvalidCalculationArgument.exception(
++           calculation: name,
++           message: "expected a map or keyword list of arguments",
++           value: args
++         )}
++    end
++  end
++
+   @from_resource_schema [
+     args: [
+-      type: :map,
++      type: :any,
+       doc: "Arguments to pass to the calculation",
+       default: %{}
+     ],
++    allow_expr?: [
++      type: :boolean,
++      default: true,
++      doc:
++        "Whether or not expression arguments are allowed. Set to false when parsing user input."
++    ],
+     source_context: [
+       type: :map,
+       doc: "Context from the source query or changeset.",
+@@ -224,7 +252,11 @@ defmodule Ash.Query.Calculation do
+ 
+     with {:ok, opts} <- FromResourceOpts.validate(opts),
+          {:ok, args} <-
+-           Ash.Query.validate_calculation_arguments(resource_calculation, opts.args),
++           Ash.Query.validate_calculation_arguments(
++             resource_calculation,
++             opts.args,
++             opts.allow_expr?
++           ),
+          {:ok, calculation} <-
+            new(
+              name,
+diff --git a/lib/ash/query/query.ex b/lib/ash/query/query.ex
+index 441ee8a..257c240 100644
+--- a/lib/ash/query/query.ex
++++ b/lib/ash/query/query.ex
+@@ -2303,7 +2303,7 @@ defmodule Ash.Query do
+   end
+ 
+   defp load_resource_calculation(query, resource_calculation, args, load_through \\ nil) do
+-    if Keyword.keyword?(args) || is_map(args) do
++    if Keyword.keyword?(args) || is_map(args) || valid_load_argument_list?(args) do
+       {name, load} =
+         cond do
+           Keyword.keyword?(args) ->
+@@ -2408,6 +2408,12 @@ defmodule Ash.Query do
+     end
+   end
+ 
++  defp all_pairs?(args) when is_list(args) do
++    Enum.all?(args, &match?({_, _}, &1))
++  rescue
++    _ -> false
++  end
++
+   defp fetch_key(map, key) when is_map(map) do
+     Map.fetch(map, key)
+   end
+@@ -2552,18 +2558,38 @@ defmodule Ash.Query do
+     end
+   end
+ 
++  defp valid_load_argument_list?(args) when is_list(args) and args != [] do
++    Enum.all?(args, &match?({_, _}, &1))
++  rescue
++    _ -> false
++  end
++
++  defp valid_load_argument_list?(_), do: false
++
+   @doc false
+   def validate_calculation_arguments(calculation, args, allow_expr? \\ true) do
+-    args =
+-      if Keyword.keyword?(args) do
+-        Map.new(args)
+-      else
+-        args
+-      end
++    cond do
++      is_nil(args) ->
++        validate_calculation_arguments(calculation, %{}, allow_expr?)
++
++      is_map(args) and not is_struct(args) ->
++        do_validate_calculation_arguments(calculation, args, allow_expr?)
+ 
+-    args = Map.delete(args, :as)
++      Keyword.keyword?(args) ->
++        do_validate_calculation_arguments(calculation, Map.new(args), allow_expr?)
++
++      true ->
++        {:error,
++         InvalidCalculationArgument.exception(
++           calculation: calc_name(calculation),
++           message: "expected a map or keyword list of arguments",
++           value: args
++         )}
++    end
++  end
+ 
+-    has_one_expr? = Enum.any?(args, fn {_, value} -> Ash.Expr.expr?(value) end)
++  defp do_validate_calculation_arguments(calculation, args, allow_expr?) do
++    args = args |> Map.delete(:as) |> Map.delete("as")
+ 
+     args
+     |> Enum.reduce_while({:ok, %{}}, fn {key, value}, {:ok, arg_values} ->
+@@ -2583,22 +2609,10 @@ defmodule Ash.Query do
+ 
+       cond do
+         !argument ->
+-          error_calc =
+-            case calculation do
+-              %{calc_name: calc_name} ->
+-                calc_name
+-
+-              %Ash.Resource.Calculation{name: name} ->
+-                name
+-
+-              calc ->
+-                calc
+-            end
+-
+           {:halt,
+            {:error,
+             Ash.Error.Invalid.NoSuchInput.exception(
+-              calculation: error_calc,
++              calculation: calc_name(calculation),
+               input: key,
+               inputs: Enum.map(calculation.arguments, & &1.name)
+             )}}
+@@ -2619,7 +2633,7 @@ defmodule Ash.Query do
+            {:error,
+             InvalidCalculationArgument.exception(
+               field: argument.name,
+-              calculation: calculation.name,
++              calculation: calc_name(calculation),
+               message: "does not support expressions",
+               value: value
+             )}}
+@@ -2632,95 +2646,93 @@ defmodule Ash.Query do
+            {:error,
+             InvalidCalculationArgument.exception(
+               field: argument.name,
+-              calculation: calculation.name,
++              calculation: calc_name(calculation),
+               message: "is required",
+               value: value
+             )}}
+ 
+-        is_nil(Map.get(args, argument.name, Map.get(args, to_string(argument.name)))) &&
+-            not is_nil(value) ->
+-          if has_one_expr? do
+-            {:cont,
+-             {:ok,
+-              Map.put(
+-                arg_values,
+-                argument.name,
+-                %Ash.Query.Function.Type{
+-                  arguments: [value, argument.type, argument.constraints]
+-                }
+-              )}}
+-          else
+-            {:cont,
+-             {:ok,
+-              Map.put(
+-                arg_values,
+-                argument.name,
+-                value
+-              )}}
+-          end
+-
+         true ->
+-          with {:ok, casted} <- Ash.Type.cast_input(argument.type, value, argument.constraints),
+-               {:ok, casted} <-
+-                 Ash.Type.apply_constraints(argument.type, casted, argument.constraints) do
+-            if has_one_expr? do
+-              {:cont,
+-               {:ok,
+-                Map.put(
+-                  arg_values,
+-                  argument.name,
+-                  %Ash.Query.Function.Type{
+-                    arguments: [value, argument.type, argument.constraints]
+-                  }
+-                )}}
+-            else
+-              cond do
+-                is_nil(casted) && argument.allow_nil? ->
+-                  {:cont, {:ok, Map.put(arg_values, argument.name, nil)}}
+-
+-                is_nil(casted) && is_nil(argument.default) ->
+-                  {:halt,
+-                   {:error,
+-                    InvalidCalculationArgument.exception(
+-                      field: argument.name,
+-                      calculation: calculation.name,
+-                      message: "is required",
+-                      value: value
+-                    )}}
+-
+-                is_nil(Map.get(args, argument.name, Map.get(args, to_string(argument.name)))) &&
+-                    not is_nil(value) ->
+-                  {:cont,
+-                   {:ok,
+-                    Map.put(
+-                      arg_values,
+-                      argument.name,
+-                      value
+-                    )}}
+-
+-                true ->
+-                  {:cont, {:ok, Map.put(arg_values, argument.name, casted)}}
+-              end
+-            end
+-          else
+-            {:error, error} when is_binary(error) ->
+-              {:halt,
+-               {:error,
+-                InvalidCalculationArgument.exception(
+-                  field: argument.name,
+-                  calculation: calculation.name,
+-                  message: error,
+-                  value: value
+-                )}}
++          case cast_calculation_argument(argument, value) do
++            {:ok, casted} ->
++              {:cont, {:ok, Map.put(arg_values, argument.name, casted)}}
+ 
+-            {:error, error} ->
+-              {:halt, {:error, Ash.Error.to_ash_error(error)}}
++            {:error, errors} ->
++              {:halt, {:error, calc_argument_errors(calculation, argument, value, errors)}}
+           end
+       end
+     end)
+     |> set_defaults(calculation)
+   end
+ 
++  defp cast_calculation_argument(argument, value) do
++    case Ash.Type.cast_input(argument.type, value, argument.constraints) do
++      {:ok, casted} ->
++        case Ash.Type.apply_constraints(argument.type, casted, argument.constraints) do
++          {:ok, casted} ->
++            {:ok, casted}
++
++          {:error, error} ->
++            {:error, error}
++
++          :error ->
++            {:error, "is invalid"}
++        end
++
++      {:error, error} ->
++        {:error, error}
++
++      :error ->
++        {:error, "is invalid"}
++    end
++  end
++
++  defp calc_argument_errors(calculation, argument, value, errors) do
++    errors
++    |> Ash.Helpers.flatten_preserving_keywords()
++    |> Enum.map(fn
++      error when is_binary(error) ->
++        InvalidCalculationArgument.exception(
++          calculation: calc_name(calculation),
++          field: argument.name,
++          message: error,
++          value: value
++        )
++
++      error when is_list(error) ->
++        InvalidCalculationArgument.exception(
++          calculation: calc_name(calculation),
++          field: error[:field] || argument.name,
++          message: error[:message] || "is invalid",
++          value: value,
++          vars: error
++        )
++
++      error when is_exception(error) ->
++        InvalidCalculationArgument.exception(
++          calculation: calc_name(calculation),
++          field: Map.get(error, :field) || argument.name,
++          message: Exception.message(error),
++          value: value
++        )
++
++      _error ->
++        InvalidCalculationArgument.exception(
++          calculation: calc_name(calculation),
++          field: argument.name,
++          message: "is invalid",
++          value: value
++        )
++    end)
++    |> case do
++      [error] -> error
++      errors -> errors
++    end
++  end
++
++  defp calc_name(%{calc_name: calc_name}) when not is_nil(calc_name), do: calc_name
++  defp calc_name(%Ash.Resource.Calculation{name: name}), do: name
++  defp calc_name(calc), do: calc
++
+   defp set_defaults({:ok, inputs}, calculation) do
+     Enum.reduce_while(calculation.arguments, {:ok, inputs}, fn argument, {:ok, inputs} ->
+       value =
+@@ -3766,12 +3778,22 @@ defmodule Ash.Query do
+ 
+     {args, opts} =
+       if Keyword.keyword?(opts_or_args) do
+-        {opts_or_args[:args] || %{}, opts_or_args}
++        {opts_or_args[:args], opts_or_args}
+       else
+         {opts_or_args, opts}
+       end
+ 
+-    args = Map.put(args, :as, as_name)
++    args =
++      cond do
++        is_map(args) and not is_struct(args) ->
++          Map.put(args, :as, as_name)
++
++        is_list(args) and args != [] and all_pairs?(args) ->
++          args |> Map.new() |> Map.put(:as, as_name)
++
++        true ->
++          args
++      end
+ 
+     if resource_calculation = Ash.Resource.Info.calculation(query.resource, calc_name) do
+       if opts[:load_through] do
+diff --git a/test/calculations/calculation_arguments_test.exs b/test/calculations/calculation_arguments_test.exs
+new file mode 100644
+index 0000000..853b6bf
+--- /dev/null
++++ b/test/calculations/calculation_arguments_test.exs
+@@ -0,0 +1,604 @@
++# SPDX-FileCopyrightText: 2019 ash contributors <https://github.com/ash-project/ash/graphs/contributors>
++#
++# SPDX-License-Identifier: MIT
++defmodule Ash.Test.CalculationArgumentsTest do
++  @moduledoc """
++  Tests for calculation argument handling across loads, filters and sorts.
++
++  In particular, these tests ensure that:
++
++  * literal arguments are cast and constrained exactly once, and the
++    calculation uses exactly that value (also beside expression arguments and
++    in typed comparisons against attributes of the same type)
++  * atom and string argument names behave consistently
++  * scalar and array arguments behave consistently
++  * malformed argument containers, unknown arguments and custom type callback
++    rejections return structured input errors
++  * `filter_input` keeps rejecting expression arguments in map and tuple forms
++  * required/optional/default argument semantics are preserved, including
++    values normalized to nil
++  """
++  use ExUnit.Case, async: true
++
++  require Ash.Query
++  import Ash.Expr, only: [expr: 1]
++
++  alias Ash.Test.Domain, as: Domain
++
++  defmodule NormalizingType do
++    @moduledoc """
++    A type whose `cast_input/2` normalizes odd integers by doubling them, and
++    which rejects its own output (even integers) and non-integers. Casting a
++    value a second time therefore fails, so arguments must only ever be cast
++    once.
++    """
++    use Ash.Type
++
++    @impl true
++    def constraints do
++      [min: [type: :integer, doc: "A minimum value for the normalized amount"]]
++    end
++
++    @impl true
++    def storage_type(_constraints), do: :integer
++
++    @impl true
++    def cast_input(nil, _constraints), do: {:ok, nil}
++
++    def cast_input(value, _constraints) do
++      cond do
++        is_integer(value) and rem(value, 2) == 1 ->
++          {:ok, value * 2}
++
++        is_integer(value) ->
++          {:error, [message: "already normalized"]}
++
++        true ->
++          {:error, "must be an integer"}
++      end
++    end
++
++    @impl true
++    def cast_input_array(values, constraints) do
++      Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
++        case cast_input(value, constraints) do
++          {:ok, value} -> {:cont, {:ok, List.wrap(acc) ++ [value]}}
++          {:error, error} -> {:halt, {:error, error}}
++        end
++      end)
++    end
++
++    @impl true
++    def cast_stored(nil, _constraints), do: {:ok, nil}
++    def cast_stored(value, _constraints) when is_integer(value), do: {:ok, value}
++    def cast_stored(_, _), do: {:error, "nope"}
++
++    @impl true
++    def dump_to_native(nil, _constraints), do: {:ok, nil}
++    def dump_to_native(value, _constraints) when is_integer(value), do: {:ok, value}
++    def dump_to_native(_, _), do: {:error, "nope"}
++
++    @impl true
++    def apply_constraints(nil, _constraints), do: {:ok, nil}
++
++    def apply_constraints(value, constraints) do
++      min = constraints[:min]
++
++      if min && value < min do
++        {:error, "must be greater than or equal to #{min}"}
++      else
++        {:ok, value}
++      end
++    end
++
++    @impl true
++    def equal?(left, right, _constraints), do: left == right
++  end
++
++  defmodule Post do
++    @moduledoc false
++    use Ash.Resource,
++      domain: Domain,
++      data_layer: Ash.DataLayer.Ets
++
++    ets do
++      private?(true)
++    end
++
++    actions do
++      default_accept :*
++      defaults [:read, :create, :update, :destroy]
++    end
++
++    attributes do
++      uuid_primary_key :id
++
++      attribute :value, NormalizingType do
++        public?(true)
++      end
++
++      attribute :first_name, :string, public?: true
++      attribute :last_name, :string, public?: true
++    end
++
++    calculations do
++      # Compares the (cast) argument against an attribute of the same type.
++      calculate :matches, :boolean, expr(^arg(:amount) == value) do
++        public?(true)
++
++        argument :amount, NormalizingType do
++          allow_expr?(true)
++        end
++
++        argument :other, :integer, allow_expr?: true
++      end
++
++      calculate :matches_with_min, :boolean, expr(^arg(:amount) == value) do
++        public?(true)
++
++        argument :amount, NormalizingType do
++          constraints min: 100
++        end
++      end
++
++      calculate :list_matches, :boolean, expr(^arg(:amounts) == [value]) do
++        public?(true)
++
++        argument :amounts, {:array, NormalizingType} do
++          allow_expr?(true)
++        end
++
++        argument :other, :integer, allow_expr?: true
++      end
++
++      # both arguments are referenced, one literal (cast once) and one expression
++      calculate :matches_expr, :boolean, expr(^arg(:amount) == ^arg(:other)) do
++        public?(true)
++
++        argument :amount, NormalizingType do
++          allow_expr?(true)
++        end
++
++        argument :other, :integer, allow_expr?: true
++      end
++
++      calculate :greeting, :string, expr(first_name <> ^arg(:separator) <> last_name) do
++        public?(true)
++
++        argument :separator, :string do
++          default " - "
++          constraints allow_empty?: true, trim?: false
++        end
++      end
++
++      calculate :shouting, :string, expr(^arg(:word) <> "!") do
++        public?(true)
++
++        argument :word, :string do
++          allow_nil?(false)
++        end
++      end
++    end
++  end
++
++  # value 3 is cast to 6 when stored
++  test "empty call syntax and 3-tuples stay structured" do
++    create_post!()
++
++    # `matches()` is not valid calculation syntax (pre-existing behavior):
++    # it should not crash with a raw CaseClauseError.
++    error =
++      try do
++        Post
++        |> Ash.Query.filter(matches() == true)
++        |> Ash.read!()
++
++        nil
++      rescue
++        e -> e
++      end
++
++    assert error != nil
++
++    error =
++      try do
++        Post
++        |> Ash.Query.filter(matches: {%{amount: 3}, [eq: true], :extra})
++        |> Ash.read!()
++
++        nil
++      rescue
++        e -> e
++      end
++
++    assert %Ash.Error.Invalid{errors: errors} = Ash.Error.to_ash_error(error)
++
++    assert Enum.any?(errors, fn error ->
++             Exception.message(error) =~ "invalid calculation reference"
++           end)
++  end
++
++  defp create_post!(attrs \\ []) do
++    Post
++    |> Ash.Changeset.for_create(
++      :create,
++      Keyword.merge([value: 3, first_name: "zach", last_name: "daniel"], attrs)
++    )
++    |> Ash.create!()
++  end
++
++  describe "valid arguments" do
++    setup do
++      %{post: create_post!()}
++    end
++
++    test "cast literal arguments are used consistently when loading and filtering", %{
++      post: post
++    } do
++      # the argument 3 is cast once to 6, which equals the (cast) `value` of 6
++      assert [%{matches: true}] =
++               Post
++               |> Ash.Query.load(matches: %{amount: 3})
++               |> Ash.read!()
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches(amount: 3) == true)
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches: %{input: %{amount: 3}, eq: true})
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches: {%{amount: 3}, eq: true})
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++    end
++
++    test "cast literal arguments are used consistently when sorting", %{post: post} do
++      other = create_post!(value: 5)
++
++      assert [true, false] =
++               Post
++               |> Ash.Query.sort(matches: {%{amount: 3}, :desc})
++               |> Ash.Query.load(matches: %{amount: 3})
++               |> Ash.read!()
++               |> Enum.map(& &1.matches)
++
++      assert post.id != other.id
++    end
++
++    test "string argument names behave like atom argument names", %{post: post} do
++      assert [%{matches: true}] =
++               Post
++               |> Ash.Query.load(matches: %{"amount" => 3})
++               |> Ash.read!()
++
++      assert [%{matches: true}] =
++               Post
++               |> Ash.Query.load(matches: [{"amount", 3}])
++               |> Ash.read!()
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches(%{"amount" => 3}) == true)
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++
++      assert [%{greeting: "zach - daniel"}] =
++               Post
++               |> Ash.Query.load(greeting: %{"separator" => " - "})
++               |> Ash.read!()
++    end
++
++    test "literal arguments beside expression arguments are cast and constrained once, not twice",
++         %{
++           post: post
++         } do
++      assert [%{matches: true}] =
++               Post
++               |> Ash.Query.load(matches: %{amount: 3, other: expr(value + 1)})
++               |> Ash.read!()
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches(amount: 3, other: expr(value + 1)) == true)
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++
++      assert [%{matches: true}] =
++               Post
++               |> Ash.Query.load(matches: %{"amount" => 3, "other" => expr(value + 1)})
++               |> Ash.read!()
++    end
++
++    test "array arguments work beside literal and expression arguments", %{post: post} do
++      assert [%{list_matches: true}] =
++               Post
++               |> Ash.Query.load(list_matches: %{amounts: [3], other: expr(value + 1)})
++               |> Ash.read!()
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(list_matches(amounts: [3], other: expr(value + 1)) == true)
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++
++      # indexed maps are supported for array arguments
++      assert [%{list_matches: true}] =
++               Post
++               |> Ash.Query.load(list_matches: %{amounts: %{0 => 3}})
++               |> Ash.read!()
++    end
++
++    test "referenced expression arguments are evaluated against cast literal arguments", %{
++      post: post
++    } do
++      assert [%{matches_expr: true}] =
++               Post
++               |> Ash.Query.load(matches_expr: %{amount: 3, other: expr(value)})
++               |> Ash.read!()
++
++      assert [%{matches_expr: true}] =
++               Post
++               |> Ash.Query.load(matches_expr: %{"amount" => 3, "other" => expr(value)})
++               |> Ash.read!()
++
++      assert [id] =
++               Post
++               |> Ash.Query.filter(matches_expr(amount: 3, other: expr(value)) == true)
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++    end
++
++    test "arguments work through sorts with string names", %{post: post} do
++      other = create_post!(value: 5)
++
++      assert [true, false] =
++               Post
++               |> Ash.Query.sort(matches: {%{"amount" => 3}, :desc})
++               |> Ash.Query.load(matches: %{amount: 3})
++               |> Ash.read!()
++               |> Enum.map(& &1.matches)
++
++      assert post.id != other.id
++    end
++  end
++
++  describe "input errors" do
++    setup do
++      %{post: create_post!()}
++    end
++
++    test "unknown arguments return structured errors", %{post: _post} do
++      assert %{valid?: false, errors: [%Ash.Error.Invalid.NoSuchInput{} = error]} =
++               Post
++               |> Ash.Query.load(matches: %{nope: 1})
++
++      assert Exception.message(error) =~ "No such input `nope` for calculation matches"
++
++      assert %{valid?: false, errors: [%Ash.Error.Invalid.NoSuchInput{}]} =
++               Post
++               |> Ash.Query.load(matches: %{"nope" => 1})
++
++      assert {:error, %Ash.Error.Invalid.NoSuchInput{}} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :matches),
++                 %{"nope" => 1}
++               )
++    end
++
++    test "malformed argument containers return structured errors" do
++      calculation = Ash.Resource.Info.calculation(Post, :matches)
++
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{} = error} =
++               Ash.Query.validate_calculation_arguments(calculation, [1, 2, 3])
++
++      assert error.message =~ "expected a map or keyword list of arguments"
++
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{}} =
++               Ash.Query.validate_calculation_arguments(calculation, "nope")
++
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{}} =
++               Ash.Query.validate_calculation_arguments(calculation, %Date{
++                 year: 2024,
++                 month: 1,
++                 day: 1
++               })
++
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{}} =
++               Ash.Query.validate_calculation_arguments(calculation, 5)
++    end
++
++    test "malformed argument containers in filters return structured errors", %{post: _post} do
++      error =
++        try do
++          Post
++          |> Ash.Query.filter(matches: {[1, 2, 3], eq: true})
++          |> Ash.read!()
++
++          flunk("expected an error")
++        rescue
++          e -> e
++        end
++
++      # the error is a structured calculation argument error, not a raw raise
++      assert %Ash.Error.Invalid{errors: errors} = Ash.Error.to_ash_error(error)
++
++      assert Enum.any?(errors, fn
++               %Ash.Error.Query.InvalidCalculationArgument{} = error ->
++                 error.message =~ "expected a map or keyword list of arguments"
++
++               _ ->
++                 false
++             end)
++    end
++
++    test "invalid calculation reference tuples return structured errors" do
++      error =
++        try do
++          Post
++          |> Ash.Query.filter(matches: {%{amount: 3}})
++          |> Ash.read!()
++
++          flunk("expected an error")
++        rescue
++          e -> e
++        end
++
++      assert %Ash.Error.Invalid{errors: errors} = Ash.Error.to_ash_error(error)
++
++      assert Enum.any?(errors, fn error ->
++               Exception.message(error) =~ "invalid calculation reference"
++             end)
++    end
++
++    test "cast rejections return structured errors with the callback message" do
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{} = error} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :matches),
++                 %{amount: 4}
++               )
++
++      # the custom type rejects its own output (even integers)
++      assert error.message =~ "already normalized"
++
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{} = error} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :matches),
++                 %{"amount" => "not an integer"}
++               )
++
++      assert error.message =~ "must be an integer"
++    end
++
++    test "constraint rejections return structured errors with the callback message" do
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{} = error} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :matches_with_min),
++                 %{amount: 3}
++               )
++
++      assert error.message =~ "must be greater than or equal to 100"
++    end
++
++    test "required arguments return structured errors" do
++      assert {:error, %Ash.Error.Query.InvalidCalculationArgument{} = error} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :shouting),
++                 %{}
++               )
++
++      assert error.message =~ "is required"
++
++      assert %{valid?: false, errors: [%Ash.Error.Query.InvalidCalculationArgument{}]} =
++               Post
++               |> Ash.Query.load(shouting: %{})
++    end
++  end
++
++  describe "filter_input" do
++    setup do
++      %{post: create_post!()}
++    end
++
++    test "rejects expression arguments in the map form", %{post: _post} do
++      assert %{valid?: false, errors: [%Ash.Error.Query.InvalidCalculationArgument{} = error]} =
++               Post
++               |> Ash.Query.filter_input(matches: %{input: %{amount: expr(value)}, eq: true})
++
++      assert error.message =~ "does not support expressions"
++    end
++
++    test "rejects expression arguments in the tuple form", %{post: _post} do
++      assert %{valid?: false, errors: [%Ash.Error.Query.InvalidCalculationArgument{} = error]} =
++               Post
++               |> Ash.Query.filter_input(matches: {%{amount: expr(value)}, eq: true})
++
++      assert error.message =~ "does not support expressions"
++    end
++
++    test "accepts literal arguments in the map form", %{post: post} do
++      assert [id] =
++               Post
++               |> Ash.Query.filter_input(matches: %{input: %{amount: 3}, eq: true})
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++    end
++
++    test "accepts literal arguments in the tuple form", %{post: post} do
++      assert [id] =
++               Post
++               |> Ash.Query.filter_input(matches: {%{amount: 3}, eq: true})
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++    end
++  end
++
++  describe "defaults and nil" do
++    setup do
++      %{post: create_post!()}
++    end
++
++    test "a nil argument container in a tuple filter means omitted arguments", %{post: post} do
++      assert [id] =
++               Post
++               |> Ash.Query.filter(greeting: {nil, eq: "zach - daniel"})
++               |> Ash.read!()
++               |> Enum.map(& &1.id)
++
++      assert id == post.id
++    end
++
++    test "defaults are applied when arguments are omitted", %{post: _post} do
++      assert {:ok, %{separator: " - "}} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :greeting),
++                 %{}
++               )
++
++      assert [%{greeting: "zach - daniel"}] =
++               Post
++               |> Ash.Query.load(:greeting)
++               |> Ash.read!()
++    end
++
++    test "values normalized to nil are retained, not replaced by defaults", %{post: _post} do
++      assert {:ok, %{separator: nil}} =
++               Ash.Query.validate_calculation_arguments(
++                 Ash.Resource.Info.calculation(Post, :greeting),
++                 %{separator: nil}
++               )
++    end
++
++    test "nil argument values do not cast again", %{post: _post} do
++      calculation = Ash.Resource.Info.calculation(Post, :matches)
++
++      assert {:ok, %{amount: nil}} =
++               Ash.Query.validate_calculation_arguments(calculation, %{amount: nil})
++    end
++  end
++end

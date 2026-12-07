@@ -1,0 +1,299 @@
+diff --git a/lib/plausible/application.ex b/lib/plausible/application.ex
+index 2bae31a..0fc99be 100644
+--- a/lib/plausible/application.ex
++++ b/lib/plausible/application.ex
+@@ -164,7 +164,7 @@ defmodule Plausible.Application do
+           adapter_opts: [
+             n_lock_partitions: 1,
+             ttl_check_interval: false,
+-            ets_options: [:bag, read_concurrency: true]
++            ets_options: [read_concurrency: true]
+           ],
+           warmers: [
+             refresh_all:
+diff --git a/lib/plausible/cache.ex b/lib/plausible/cache.ex
+index c03c96b..1e67a41 100644
+--- a/lib/plausible/cache.ex
++++ b/lib/plausible/cache.ex
+@@ -69,10 +69,11 @@ defmodule Plausible.Cache do
+         cache_name = Keyword.get(opts, :cache_name, name())
+         multicall_timeout = Keyword.get(opts, :multicall_timeout, :timer.seconds(5))
+ 
+-        {:ok, _} =
+-          Task.start(fn ->
+-            :rpc.multicall(Adapter, :put, [cache_name, key, value, opts], multicall_timeout)
+-          end)
++        # The local node is always part of the multicall, so the cache is guaranteed
++        # to be updated by the time this function returns. Broadcasting in the
++        # background would leave a window where reads right after a write get a
++        # stale value or a miss.
++        :rpc.multicall(Adapter, :put, [cache_name, key, value, opts], multicall_timeout)
+ 
+         :ok
+       end
+diff --git a/test/plausible_web/plugs/tracker_plug_test.exs b/test/plausible_web/plugs/tracker_plug_test.exs
+index 488b5b2..9b2eeb8 100644
+--- a/test/plausible_web/plugs/tracker_plug_test.exs
++++ b/test/plausible_web/plugs/tracker_plug_test.exs
+@@ -13,7 +13,7 @@ defmodule PlausibleWeb.TrackerPlugTest do
+   If you're making changes in the tracker template files (`src/plausible.js`, `compile.js`),
+   do regenerate the files before running tests, so they're up to date.
+   """
+-  use PlausibleWeb.ConnCase, async: true
++  use PlausibleWeb.ConnCase, async: false
+   import Plug.Test
+ 
+   alias PlausibleWeb.Tracker
+@@ -73,6 +73,201 @@ defmodule PlausibleWeb.TrackerPlugTest do
+     end
+   end
+ 
++  # In a running Community Edition instance the application cache is enabled and the
++  # tracker script is served straight from the pre-warmed `:tracker_script_cache`.
++  # The rest of the test suite expects the cache to be disabled (reads fall back to
++  # the database), so the cache is only switched on for the duration of a single
++  # request below.
++  describe "dedicated tracker scripts served from the application cache" do
++    @unknown_tracker_id "pa-4e1c6f12-000-000-0000-000000000042"
++
++    test "returns 404 for an unknown tracker script id when the cache is enabled" do
++      assert get_with_cache_enabled("/js/#{@unknown_tracker_id}.js").status == 404
++      refute PlausibleWeb.TrackerScriptCache.get(@unknown_tracker_id, force?: true)
++    end
++
++    test "serves a new script with status 200 and keeps it up to date on every update" do
++      site = new_site()
++
++      tracker_script_configuration =
++        Tracker.update_script_configuration!(
++          site,
++          Map.put(@example_config, :site_id, site.id),
++          :installation
++        )
++
++      id = tracker_script_configuration.id
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++
++      assert String.starts_with?(response, "!function(){var")
++      assert String.contains?(response, "domain:\"#{site.domain}\"")
++      assert String.contains?(response, "formSubmissions:!0")
++      refute String.contains?(response, "fileDownloads:!0")
++      refute String.contains?(response, "outboundLinks:!0")
++
++      # enable file downloads
++      Tracker.update_script_configuration!(
++        site,
++        Map.merge(Map.put(@example_config, :site_id, site.id), %{file_downloads: true}),
++        :installation
++      )
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "fileDownloads:!0")
++
++      # switch back and enable outbound links instead
++      Tracker.update_script_configuration!(
++        site,
++        Map.merge(Map.put(@example_config, :site_id, site.id), %{outbound_links: true}),
++        :installation
++      )
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "outboundLinks:!0")
++      refute String.contains?(response, "fileDownloads:!0")
++    end
++
++    test "every site gets its own script and updating one site leaves other scripts unchanged" do
++      site_a = new_site(domain: "a.example.com")
++      site_b = new_site(domain: "b.example.com")
++
++      configuration_a =
++        Tracker.update_script_configuration!(
++          site_a,
++          Map.put(@example_config, :site_id, site_a.id),
++          :installation
++        )
++
++      configuration_b =
++        Tracker.update_script_configuration!(
++          site_b,
++          Map.merge(Map.put(@example_config, :site_id, site_b.id), %{outbound_links: true}),
++          :installation
++        )
++
++      script_b_before = get_with_cache_enabled("/js/#{configuration_b.id}.js") |> response(200)
++
++      assert String.contains?(script_b_before, "domain:\"#{site_b.domain}\"")
++      assert String.contains?(script_b_before, "outboundLinks:!0")
++      refute String.contains?(script_b_before, "domain:\"#{site_a.domain}\"")
++
++      Tracker.update_script_configuration!(
++        site_a,
++        Map.merge(Map.put(@example_config, :site_id, site_a.id), %{file_downloads: true}),
++        :installation
++      )
++
++      script_a = get_with_cache_enabled("/js/#{configuration_a.id}.js") |> response(200)
++
++      assert String.contains?(script_a, "domain:\"#{site_a.domain}\"")
++      assert String.contains?(script_a, "fileDownloads:!0")
++      refute String.contains?(script_a, "domain:\"#{site_b.domain}\"")
++
++      # site B's script is unaffected by site A's update
++      script_b_after = get_with_cache_enabled("/js/#{configuration_b.id}.js") |> response(200)
++      assert script_b_after == script_b_before
++    end
++
++    test "caches a single, up-to-date script per configuration across repeated refreshes" do
++      site = new_site()
++
++      tracker_script_configuration =
++        Tracker.update_script_configuration!(
++          site,
++          Map.put(@example_config, :site_id, site.id),
++          :installation
++        )
++
++      id = tracker_script_configuration.id
++
++      refresh_tracker_script_cache()
++      refresh_tracker_script_cache()
++
++      script = cached_tracker_script(id)
++
++      assert is_binary(script)
++      assert String.contains?(script, "domain:\"#{site.domain}\"")
++
++      Tracker.update_script_configuration!(
++        site,
++        Map.merge(Map.put(@example_config, :site_id, site.id), %{file_downloads: true}),
++        :installation
++      )
++
++      refresh_tracker_script_cache_recently_updated()
++
++      script = cached_tracker_script(id)
++
++      assert is_binary(script)
++      assert String.contains?(script, "fileDownloads:!0")
++    end
++
++    test "cache refresh keeps scripts current for changes made directly in the database" do
++      site = new_site()
++      other_site = new_site(domain: "other.example.com")
++
++      tracker_script_configuration =
++        Tracker.update_script_configuration!(
++          site,
++          Map.put(@example_config, :site_id, site.id),
++          :installation
++        )
++
++      other_configuration =
++        Tracker.update_script_configuration!(
++          other_site,
++          Map.put(@example_config, :site_id, other_site.id),
++          :installation
++        )
++
++      id = tracker_script_configuration.id
++
++      # as the periodic cache warmer does
++      refresh_tracker_script_cache()
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "formSubmissions:!0")
++      refute String.contains?(response, "outboundLinks:!0")
++
++      # the configuration is changed directly in the database (as it would be by
++      # another node), without going through the tracker script cache
++      change_configuration_in_db(id, outbound_links: true)
++
++      # the more frequent lighter refresh picks the change up
++      refresh_tracker_script_cache_recently_updated()
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "outboundLinks:!0")
++      refute String.contains?(response, "fileDownloads:!0")
++
++      # and the full refresh brings it back after the setting is reverted
++      change_configuration_in_db(id, outbound_links: false, file_downloads: true)
++
++      refresh_tracker_script_cache()
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "fileDownloads:!0")
++      refute String.contains?(response, "outboundLinks:!0")
++
++      # repeated refreshes do not break the scripts, and every site keeps its own
++      refresh_tracker_script_cache()
++      refresh_tracker_script_cache_recently_updated()
++      refresh_tracker_script_cache()
++
++      response = get_with_cache_enabled("/js/#{id}.js") |> response(200)
++      assert String.contains?(response, "fileDownloads:!0")
++      assert String.contains?(response, "domain:\"#{site.domain}\"")
++
++      other_response =
++        get_with_cache_enabled("/js/#{other_configuration.id}.js") |> response(200)
++
++      assert String.contains?(other_response, "domain:\"#{other_site.domain}\"")
++      refute String.contains?(other_response, "domain:\"#{site.domain}\"")
++      refute String.contains?(other_response, "fileDownloads:!0")
++    end
++  end
++
+   describe "legacy variants" do
+     test "returns legacy script p.js" do
+       assert String.contains?(get_script("p.js"), "; samesite=strict; path=/")
+@@ -134,4 +329,50 @@ defmodule PlausibleWeb.TrackerPlugTest do
+     |> PlausibleWeb.TrackerPlug.call(opts)
+     |> response(200)
+   end
++
++  defp get_with_cache_enabled(path) do
++    original = Application.get_env(:plausible, Plausible.Cache)
++
++    Application.put_env(:plausible, Plausible.Cache, enabled: true)
++
++    try do
++      get(build_conn(), path)
++    after
++      Application.put_env(:plausible, Plausible.Cache, original)
++    end
++  end
++
++  defp cached_tracker_script(id) do
++    PlausibleWeb.TrackerScriptCache.get(id, force?: true)
++  end
++
++  defp refresh_tracker_script_cache do
++    :ok = PlausibleWeb.TrackerScriptCache.refresh_all(cache_name: :tracker_script_cache)
++  end
++
++  defp refresh_tracker_script_cache_recently_updated do
++    :ok =
++      PlausibleWeb.TrackerScriptCache.refresh_updated_recently(cache_name: :tracker_script_cache)
++  end
++
++  defp change_configuration_in_db(id, changes) do
++    sets =
++      Enum.map_join(changes, ", ", fn {key, value} ->
++        "#{key} = #{encode_db_value(value)}"
++      end)
++
++    Plausible.Repo.query!(
++      "UPDATE tracker_script_configuration SET #{sets}, updated_at = $1 WHERE id = $2",
++      [naive_now(), id]
++    )
++
++    :ok
++  end
++
++  defp encode_db_value(true), do: "TRUE"
++  defp encode_db_value(false), do: "FALSE"
++
++  defp naive_now do
++    NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
++  end
+ end

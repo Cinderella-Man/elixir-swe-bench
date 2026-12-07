@@ -1,0 +1,415 @@
+diff --git a/lib/livebook/notebook/cell.ex b/lib/livebook/notebook/cell.ex
+index 79ae159..ca5b9ba 100644
+--- a/lib/livebook/notebook/cell.ex
++++ b/lib/livebook/notebook/cell.ex
+@@ -47,21 +47,33 @@ defmodule Livebook.Notebook.Cell do
+   def evaluable?(_cell), do: false
+ 
+   @doc """
+-  Extracts all inputs from the given indexed output.
++  Extracts all inputs from the given output.
++
++  Accepts both indexed and non-indexed outputs.
+   """
+-  @spec find_inputs_in_output(indexed_output()) :: list(Livebook.Runtime.input_output())
++  @spec find_inputs_in_output(indexed_output() | Livebook.Runtime.output()) ::
++          list(Livebook.Runtime.input_output())
+   def find_inputs_in_output(output)
+ 
+-  def find_inputs_in_output({_idx, %{type: :input} = input}) do
++  def find_inputs_in_output({_idx, output}) do
++    find_inputs_in_output(output)
++  end
++
++  def find_inputs_in_output(%{type: :input} = input) do
+     [input]
+   end
+ 
+-  def find_inputs_in_output({_idx, %{type: :control, attrs: %{type: :form, fields: fields}}}) do
++  def find_inputs_in_output(%{type: :control, attrs: %{type: :form, fields: fields}}) do
+     Keyword.values(fields)
+   end
+ 
+-  def find_inputs_in_output({_idx, output}) when output.type in [:frame, :tabs, :grid] do
+-    Enum.flat_map(output.outputs, &find_inputs_in_output/1)
++  def find_inputs_in_output(%{type: :frame_update, update: {_type, outputs}}) do
++    Enum.flat_map(outputs, &find_inputs_in_output/1)
++  end
++
++  def find_inputs_in_output(%{type: type, outputs: outputs})
++      when type in [:frame, :tabs, :grid] do
++    Enum.flat_map(outputs, &find_inputs_in_output/1)
+   end
+ 
+   def find_inputs_in_output(_output), do: []
+diff --git a/lib/livebook_web/live/app_session_live.ex b/lib/livebook_web/live/app_session_live.ex
+index 65007b1..16f123e 100644
+--- a/lib/livebook_web/live/app_session_live.ex
++++ b/lib/livebook_web/live/app_session_live.ex
+@@ -387,11 +387,14 @@ defmodule LivebookWeb.AppSessionLive do
+       {:add_cell_evaluation_output, _client_id, _cell_id, %{type: :frame_update} = output} ->
+         %{ref: ref, update: {update_type, _}} = output
+ 
++        changed_input_ids = Session.Data.changed_input_ids(data)
++
+         for {idx, frame} <- Notebook.find_frame_outputs(data.notebook, ref) do
+           send_update(LivebookWeb.Output.FrameComponent,
+             id: "output-#{idx}",
+             outputs: frame.outputs,
+-            update_type: update_type
++            update_type: update_type,
++            input_views: input_views_for_frame(frame, data, changed_input_ids)
+           )
+         end
+ 
+@@ -447,6 +450,19 @@ defmodule LivebookWeb.AppSessionLive do
+     end)
+   end
+ 
++  # Inputs added by a frame update may not be included in the input views
++  # that the frame component saw last, so we compute up-to-date views for
++  # all inputs located in the given frame.
++  defp input_views_for_frame(frame, data, changed_input_ids) do
++    input_ids = for input <- Cell.find_inputs_in_output(frame), do: input.id
++
++    data.input_infos
++    |> Map.take(input_ids)
++    |> Map.new(fn {input_id, %{value: value}} ->
++      {input_id, %{value: value, changed: MapSet.member?(changed_input_ids, input_id)}}
++    end)
++  end
++
+   defp visible_outputs(notebook) do
+     for section <- Enum.reverse(notebook.sections),
+         cell <- Enum.reverse(section.cells),
+diff --git a/lib/livebook_web/live/session_live.ex b/lib/livebook_web/live/session_live.ex
+index 328f903..96e61cf 100644
+--- a/lib/livebook_web/live/session_live.ex
++++ b/lib/livebook_web/live/session_live.ex
+@@ -2763,6 +2763,19 @@ defmodule LivebookWeb.SessionLive do
+     end)
+   end
+ 
++  # Inputs added by a frame update may not be included in the input views
++  # that the frame component saw last, so we compute up-to-date views for
++  # all inputs located in the given frame.
++  defp input_views_for_frame(frame, data, changed_input_ids) do
++    input_ids = for input <- Cell.find_inputs_in_output(frame), do: input.id
++
++    data.input_infos
++    |> Map.take(input_ids)
++    |> Map.new(fn {input_id, %{value: value}} ->
++      {input_id, %{value: value, changed: MapSet.member?(changed_input_ids, input_id)}}
++    end)
++  end
++
+   def app_status(%{sessions: [app_session | _]}), do: app_session.app_status
+   def app_status(_), do: nil
+ 
+@@ -2786,11 +2799,14 @@ defmodule LivebookWeb.SessionLive do
+       {:add_cell_evaluation_output, _client_id, _cell_id, %{type: :frame_update} = output} ->
+         %{ref: ref, update: {update_type, _}} = output
+ 
++        changed_input_ids = Session.Data.changed_input_ids(data)
++
+         for {idx, frame} <- Notebook.find_frame_outputs(data.notebook, ref) do
+           send_update(LivebookWeb.Output.FrameComponent,
+             id: "output-#{idx}",
+             outputs: frame.outputs,
+-            update_type: update_type
++            update_type: update_type,
++            input_views: input_views_for_frame(frame, data, changed_input_ids)
+           )
+         end
+ 
+diff --git a/test/livebook/session/data_test.exs b/test/livebook/session/data_test.exs
+index 717a5ea..47b56fe 100644
+--- a/test/livebook/session/data_test.exs
++++ b/test/livebook/session/data_test.exs
+@@ -1945,6 +1945,74 @@ defmodule Livebook.Session.DataTest do
+                 }
+               }, _} = Data.apply_operation(data, operation)
+     end
++
++    test "stores default values for inputs added by a frame update" do
++      data =
++        data_after_operations!([
++          {:insert_section, @cid, 0, "s1"},
++          {:insert_cell, @cid, "s1", 0, :code, "c1", %{}},
++          {:set_runtime, @cid, connected_noop_runtime()},
++          evaluate_cells_operations(["setup"]),
++          {:queue_cells_evaluation, @cid, ["c1"]},
++          {:add_cell_evaluation_output, @cid, "c1",
++           %{type: :frame, ref: "1", outputs: [], placeholder: true}}
++        ])
++
++      frame_update = %{
++        type: :frame_update,
++        ref: "1",
++        update: {:append, [%{@input | ref: "ref2"}, number_input("i2", 10)]}
++      }
++
++      operation = {:add_cell_evaluation_output, @cid, "c1", frame_update}
++
++      assert {:ok,
++              %{
++                input_infos: %{
++                  "i1" => %{value: "hey"},
++                  "i2" => %{value: 10}
++                },
++                cell_infos: %{
++                  "c1" => %{
++                    eval: %{
++                      data: %{input_infos: %{"i1" => %{value: "hey"}, "i2" => %{value: 10}}}
++                    }
++                  }
++                }
++              }, _} = Data.apply_operation(data, operation)
++    end
++
++    test "keeps current values of existing inputs when a frame update adds new ones" do
++      data =
++        data_after_operations!([
++          {:insert_section, @cid, 0, "s1"},
++          {:insert_cell, @cid, "s1", 0, :code, "c1", %{}},
++          {:set_runtime, @cid, connected_noop_runtime()},
++          evaluate_cells_operations(["setup"]),
++          {:queue_cells_evaluation, @cid, ["c1"]},
++          {:add_cell_evaluation_output, @cid, "c1",
++           %{type: :frame, ref: "1", outputs: [], placeholder: true}},
++          {:add_cell_evaluation_output, @cid, "c1",
++           %{
++             type: :frame_update,
++             ref: "1",
++             update: {:replace, [@input]}
++           }},
++          {:set_input_value, @cid, "i1", "custom"}
++        ])
++
++      frame_update = %{type: :frame_update, ref: "1", update: {:append, [number_input("i2", 10)]}}
++
++      operation = {:add_cell_evaluation_output, @cid, "c1", frame_update}
++
++      assert {:ok,
++              %{
++                input_infos: %{
++                  "i1" => %{value: "custom"},
++                  "i2" => %{value: 10}
++                }
++              }, _} = Data.apply_operation(data, operation)
++    end
+   end
+ 
+   describe "apply_operation/2 given :add_cell_evaluation_response" do
+diff --git a/test/livebook_web/live/session_live_test.exs b/test/livebook_web/live/session_live_test.exs
+index 241aa53..1caed54 100644
+--- a/test/livebook_web/live/session_live_test.exs
++++ b/test/livebook_web/live/session_live_test.exs
+@@ -680,6 +680,172 @@ defmodule LivebookWeb.SessionLiveTest do
+       refute content =~ "In frame"
+     end
+ 
++    test "frame update adding inputs renders them with labels and default values",
++         %{conn: conn, session: session, test: test} do
++      Process.register(self(), test)
++      Session.subscribe(session.id)
++      evaluate_setup(session.pid)
++
++      section_id = insert_section(session.pid)
++      cell_id = insert_text_cell(session.pid, section_id, :code)
++
++      Session.queue_cell_evaluation(session.pid, cell_id)
++
++      frame = %{type: :frame, ref: "1", outputs: [terminal_text("In frame")], placeholder: true}
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame})
++
++      {:ok, view, _} = live(conn, ~p"/sessions/#{session.id}")
++      assert render(view) =~ "In frame"
++
++      frame_update = %{
++        type: :frame_update,
++        ref: "1",
++        update: {:replace, [text_input("input1", "hey"), number_input("input2", 10)]}
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame_update})
++
++      wait_for_session_update(session.pid)
++
++      # Render once, so that frame send_update is processed
++      _ = render(view)
++
++      content = render(view)
++      assert content =~ "Text input"
++      assert content =~ ~s(value="hey")
++      assert content =~ "Number input"
++      assert content =~ ~s(value="10")
++      refute content =~ "In frame"
++    end
++
++    test "frame update appending inputs to a nested frame renders them and keeps sibling outputs",
++         %{conn: conn, session: session, test: test} do
++      Process.register(self(), test)
++      Session.subscribe(session.id)
++      evaluate_setup(session.pid)
++
++      section_id = insert_section(session.pid)
++      cell_id = insert_text_cell(session.pid, section_id, :code)
++
++      Session.queue_cell_evaluation(session.pid, cell_id)
++
++      inner_frame = %{type: :frame, ref: "2", outputs: [], placeholder: true}
++
++      frame = %{
++        type: :frame,
++        ref: "1",
++        outputs: [terminal_text("Sibling output"), inner_frame],
++        placeholder: true
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame})
++
++      {:ok, view, _} = live(conn, ~p"/sessions/#{session.id}")
++      assert render(view) =~ "Sibling output"
++
++      frame_update = %{
++        type: :frame_update,
++        ref: "2",
++        update: {:append, [text_input("input1", "hey"), number_input("input2", 10)]}
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame_update})
++
++      wait_for_session_update(session.pid)
++
++      # Render once, so that frame send_update is processed
++      _ = render(view)
++
++      content = render(view)
++      assert content =~ "Sibling output"
++      assert content =~ "Text input"
++      assert content =~ ~s(value="hey")
++      assert content =~ "Number input"
++      assert content =~ ~s(value="10")
++
++      # Replacing the nested frame contents keeps the sibling output
++      # and renders the new inputs
++      frame_update = %{
++        type: :frame_update,
++        ref: "2",
++        update: {:replace, [text_input("input3", "hello")]}
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame_update})
++
++      wait_for_session_update(session.pid)
++      _ = render(view)
++
++      content = render(view)
++      assert content =~ "Sibling output"
++      assert content =~ "Text input"
++      assert content =~ ~s(value="hello")
++      refute content =~ ~s(value="hey")
++      refute content =~ ~s(value="10")
++    end
++
++    test "inputs added by frame update can be edited and keep their values across updates",
++         %{conn: conn, session: session, test: test} do
++      Process.register(self(), test)
++      Session.subscribe(session.id)
++      evaluate_setup(session.pid)
++
++      section_id = insert_section(session.pid)
++      cell_id = insert_text_cell(session.pid, section_id, :code)
++
++      Session.queue_cell_evaluation(session.pid, cell_id)
++
++      frame = %{type: :frame, ref: "1", outputs: [], placeholder: true}
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame})
++
++      {:ok, view, _} = live(conn, ~p"/sessions/#{session.id}")
++
++      frame_update = %{
++        type: :frame_update,
++        ref: "1",
++        update: {:replace, [text_input("input1", "hey")]}
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame_update})
++
++      wait_for_session_update(session.pid)
++      _ = render(view)
++
++      assert %{input_infos: %{"input1" => %{value: "hey"}}} = Session.get_data(session.pid)
++
++      view
++      |> element(~s/[data-el-outputs-container] form/)
++      |> render_change(%{"html_value" => "edited value"})
++
++      assert_receive {:event, "ref_input1", %{value: "edited value", type: :change}}
++
++      wait_for_session_update(session.pid)
++
++      assert %{input_infos: %{"input1" => %{value: "edited value"}}} =
++               Session.get_data(session.pid)
++
++      # Append another input to the same frame, the previously edited
++      # input should keep its value
++      frame_update = %{
++        type: :frame_update,
++        ref: "1",
++        update: {:append, [number_input("input2", 10)]}
++      }
++
++      send(session.pid, {:runtime_evaluation_output, cell_id, frame_update})
++
++      wait_for_session_update(session.pid)
++      _ = render(view)
++
++      content = render(view)
++      assert content =~ ~s(value="edited value")
++      assert content =~ "Number input"
++      assert content =~ ~s(value="10")
++
++      assert %{input_infos: %{"input1" => %{value: "edited value"}, "input2" => %{value: 10}}} =
++               Session.get_data(session.pid)
++    end
++
+     test "client-specific output is sent only to one target", %{conn: conn, session: session} do
+       user1 = build(:user, name: "Jake Peralta")
+       {_, client_id} = Session.register_client(session.pid, self(), user1)
+diff --git a/test/support/test_helpers.ex b/test/support/test_helpers.ex
+index 41d006e..bf7f454 100644
+--- a/test/support/test_helpers.ex
++++ b/test/support/test_helpers.ex
+@@ -119,4 +119,30 @@ defmodule Livebook.TestHelpers do
+       %{type: :terminal_text, text: unquote(text), chunk: unquote(chunk)}
+     end
+   end
++
++  @doc """
++  Builds a text input output map, with the destination set to the
++  calling process.
++  """
++  def text_input(id, default, label \\ "Text input") do
++    input_output(id, :text, default, label)
++  end
++
++  @doc """
++  Builds a number input output map, with the destination set to the
++  calling process.
++  """
++  def number_input(id, default, label \\ "Number input") do
++    input_output(id, :number, default, label)
++  end
++
++  defp input_output(id, type, default, label) do
++    %{
++      type: :input,
++      ref: "ref_" <> id,
++      id: id,
++      destination: self(),
++      attrs: %{type: type, default: default, label: label}
++    }
++  end
+ end
