@@ -99,6 +99,8 @@ defmodule EabWeb.DashboardLive do
         readiness_error: nil,
         selected_case: nil,
         rerun_error: nil,
+        # The cases ticked for a rerun, and the run they belong to.
+        rerun_pick: {nil, MapSet.new()},
         log_case: nil,
         case_attempt: nil,
         log_sections: [],
@@ -673,18 +675,38 @@ defmodule EabWeb.DashboardLive do
     end
   end
 
-  def handle_event("rerun_errors", _, %{assigns: %{endpoint: nil}} = socket),
+  def handle_event("pick_case", %{"id" => case_id}, socket) do
+    run_id = (selected(socket.assigns) || %{})["id"]
+    picked = picked(socket.assigns.rerun_pick, run_id)
+
+    picked =
+      if MapSet.member?(picked, case_id),
+        do: MapSet.delete(picked, case_id),
+        else: MapSet.put(picked, case_id)
+
+    {:noreply, assign(socket, rerun_pick: {run_id, picked}, rerun_error: nil)}
+  end
+
+  def handle_event("rerun_cases", _, %{assigns: %{endpoint: nil}} = socket),
     do:
       {:noreply,
-       assign(socket, error: "Connect the model this run used before running its errors again")}
+       assign(socket,
+         rerun_error: {:cases, "Connect the model this run used before rerunning its cases."}
+       )}
 
-  def handle_event("rerun_errors", params, socket) do
+  def handle_event("rerun_cases", _, socket) do
     assigns = socket.assigns
-    cases = List.wrap(params["cases"])
+    run = selected(assigns)
+    picked = picked(assigns.rerun_pick, run["id"])
+    cases = Enum.filter(run["cases"], &MapSet.member?(picked, &1))
 
-    case Runs.rerun_errors(assigns.selected, cases, assigns.endpoint, assigns.key) do
-      {:ok, _} -> {:noreply, refresh(assign(socket, error: nil))}
-      {:error, message} -> {:noreply, assign(socket, error: message)}
+    case Runs.rerun_cases(run["id"], cases, assigns.endpoint, assigns.key) do
+      {:ok, _} ->
+        {:noreply,
+         refresh(assign(socket, rerun_pick: {nil, MapSet.new()}, rerun_error: nil, error: nil))}
+
+      {:error, message} ->
+        {:noreply, assign(socket, rerun_error: {:cases, message})}
     end
   end
 
@@ -1193,16 +1215,15 @@ defmodule EabWeb.DashboardLive do
   defp outcome(%{"status" => "completed", "grade" => %{"passed" => false}}), do: "Failed"
   defp outcome(attempt), do: String.capitalize(attempt["status"] || "incomplete")
 
-  # A stopped run's evaluation errors, which can be run again inside it, with their messages.
-  defp evaluation_errors(%{"release_id" => release, "status" => status} = run)
-       when is_binary(release) and status in ~w(interrupted cancelled error) do
-    for id <- run["cases"],
-        attempt = get_in(run, ["attempts", id]),
-        attempt["status"] == "error",
-        do: {id, attempt["error"]}
-  end
+  defp picked({run_id, cases}, run_id), do: cases
+  defp picked(_, _run_id), do: MapSet.new()
 
-  defp evaluation_errors(_run), do: []
+  # A stopped run, cleaned up and not on the results page, can rerun any of its cases in place.
+  defp rerunnable?(run, added) do
+    is_map(run) and is_binary(run["release_id"]) and
+      run["status"] in ~w(interrupted cancelled error completed) and
+      run["cleanup_pending"] == false and not added
+  end
 
   defp case_status(run, id) do
     phase = get_in(run, ["case_phases", id]) || if(run["current_case"] == id, do: run["phase"])
@@ -1313,7 +1334,8 @@ defmodule EabWeb.DashboardLive do
             do: Enum.count(assigns.run["cases"], &(case_status(assigns.run, &1) == "Error")),
             else: 0
           ),
-        evaluation_errors: evaluation_errors(assigns.run),
+        rerunnable: rerunnable?(assigns.run, assigns.result_added),
+        picked: picked(assigns.rerun_pick, (assigns.run || %{})["id"]),
         project_counts: Enum.frequencies_by(assigns.cases, &(&1["project"] || &1["suite"]))
       )
 
@@ -2065,39 +2087,6 @@ defmodule EabWeb.DashboardLive do
             >
               Resume unfinished cases
             </button>
-            <form
-              :if={@evaluation_errors != []}
-              id="rerun-errors"
-              class="rerun-errors"
-              phx-submit="rerun_errors"
-            >
-              <fieldset>
-                <legend>Run evaluation errors again in this run</legend>
-                <label :for={{id, message} <- @evaluation_errors} class="rerun-error-case">
-                  <input type="checkbox" name="cases[]" value={id} checked />
-                  <span class="case-id">{id}</span>
-                  <span :if={message} class="fine-print">{String.slice(message, 0, 160)}</span>
-                </label>
-              </fieldset>
-              <button
-                id="rerun-errors-submit"
-                type="submit"
-                class="secondary"
-                disabled={
-                  is_nil(@endpoint) or @detecting or @cache_busy or busy?(@snapshot) or
-                    @snapshot.cleaning or
-                    not is_nil(@snapshot.cleanup_error)
-                }
-              >
-                Run selected cases again
-              </button>
-              <p class="fine-print">
-                Each selected case starts again from scratch on the connected model, which must be the one this run used, with this run's settings and seed {get_in(
-                  @run,
-                  ["settings", "seed"]
-                ) || "(none)"}. The new result replaces the error in this run and its score; the errored attempt stays in the run's folder under prior-attempts. Passed and failed cases are never run again here.
-              </p>
-            </form>
             <div class="scoreboard" aria-label="Run score">
               <div class="metric passed">
                 <span>Passed</span><strong>{@score["passed"]}</strong>
@@ -2200,8 +2189,24 @@ defmodule EabWeb.DashboardLive do
             </p>
             <div class="cases-heading">
               <h3>Cases <span>{@score["planned"]}</span></h3>
-              <span>Expand a case to inspect its evidence</span>
+              <span :if={!@rerunnable}>Expand a case to inspect its evidence</span>
+              <button
+                :if={@rerunnable}
+                id="rerun-cases"
+                class="secondary"
+                phx-click="rerun_cases"
+                disabled={
+                  MapSet.size(@picked) == 0 or @detecting or @cache_busy or busy?(@snapshot) or
+                    @snapshot.cleaning or not is_nil(@snapshot.cleanup_error)
+                }
+                title="Ticked cases start again from scratch in this run, with its seed"
+              >
+                Rerun {MapSet.size(@picked)} selected
+              </button>
             </div>
+            <p :if={match?({:cases, _}, @rerun_error)} class="notice error" role="alert">
+              {elem(@rerun_error, 1)}
+            </p>
             <div class="case-list">
               <article
                 :for={
@@ -2210,7 +2215,17 @@ defmodule EabWeb.DashboardLive do
                 }
                 class={["case-item", id == @log_case && "is-expanded"]}
               >
-                <h4 class="case-heading">
+                <h4 class={["case-heading", @rerunnable && "is-pickable"]}>
+                  <input
+                    :if={@rerunnable}
+                    type="checkbox"
+                    id={"pick-#{id}"}
+                    class="case-pick"
+                    phx-click="pick_case"
+                    phx-value-id={id}
+                    checked={MapSet.member?(@picked, id)}
+                    aria-label={"Rerun #{id}"}
+                  />
                   <button
                     id={"case-#{id}"}
                     class="case-toggle"

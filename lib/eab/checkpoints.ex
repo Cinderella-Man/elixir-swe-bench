@@ -184,12 +184,25 @@ defmodule Eab.Checkpoints do
       # A crash after the rename but before the run record update is recovered
       # from the same generation directory, never by overwriting its evidence.
       if File.dir?(Store.path(target)) do
+        # A completed case that is rerun keeps its completion receipt with its evidence; left
+        # in place it would name files that are gone.
+        receipt = Store.path("runs/#{run["id"]}/checkpoints/#{id}.json")
+
+        if File.exists?(receipt),
+          do: File.rename!(receipt, Store.path("#{target}/checkpoint.json"))
+
         record = Store.read("#{target}/attempt.json", %{})
         progress = Store.read("#{target}/agent-progress.json", %{})
 
         history =
           Map.merge(record, progress)
           |> Map.take(~w(status calls generated_tokens stop_reason error))
+          |> then(fn history ->
+            case get_in(record, ["grade", "passed"]) do
+              passed when is_boolean(passed) -> Map.put(history, "passed", passed)
+              _ -> history
+            end
+          end)
 
         entry =
           Map.merge(history, %{

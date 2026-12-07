@@ -282,14 +282,17 @@ defmodule Eab.RunLogs do
     |> Map.merge(archived_attempts(run))
   end
 
-  # Attempts a resume set aside and started again: interrupted ones, and evaluation errors run
-  # again inside the run. Their logs stay in the controller's data folder.
+  # Attempts a resume set aside and started again: interrupted ones, and cases rerun inside the
+  # run, with the outcome each had. Their logs stay in the controller's data folder.
   defp archived_attempts(%{"attempt_history" => [_ | _] = history}),
     do: %{
       "archived_attempts" =>
         Enum.map(
           history,
-          &Map.take(&1, ~w(case generation status error stop_reason calls generated_tokens))
+          &Map.take(
+            &1,
+            ~w(case generation status passed error stop_reason calls generated_tokens)
+          )
         )
     }
 

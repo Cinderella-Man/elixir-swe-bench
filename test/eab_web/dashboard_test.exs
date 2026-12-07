@@ -540,8 +540,8 @@ defmodule EabWeb.DashboardTest do
     assert has_element?(view, "#case-rerun [role=alert]", "Connect the model this run used")
   end
 
-  test "a stopped run offers its evaluation errors, and only those, to run again inside it" do
-    id = "error-rerun-test"
+  test "any case of a stopped run can be ticked and rerun, and needs a connected model" do
+    id = "case-pick-test"
     [a, b, c | _] = Eab.Inventory.all()
 
     run = %{
@@ -565,20 +565,27 @@ defmodule EabWeb.DashboardTest do
     Eab.Store.index_run(run)
     on_exit(fn -> File.rm_rf!(Eab.Store.path("runs/#{id}")) end)
     {:ok, view, _} = live(build_conn(), "/")
-    assert has_element?(view, "#rerun-errors input[type=checkbox][value='#{b}'][checked]")
-    refute has_element?(view, "#rerun-errors input[value='#{a}']")
-    refute has_element?(view, "#rerun-errors input[value='#{c}']")
-    assert has_element?(view, "#rerun-errors", "Prompt count differs")
-    assert has_element?(view, "#rerun-errors", "seed 193788723")
-    assert has_element?(view, "#rerun-errors-submit[disabled]")
-    view |> form("#rerun-errors", %{"cases" => [b]}) |> render_submit()
+
+    for case_id <- [a, b, c], do: assert(has_element?(view, "#pick-#{case_id}"))
+    assert has_element?(view, "#rerun-cases[disabled]", "Rerun 0 selected")
+
+    view |> element("#pick-#{a}") |> render_click()
+    view |> element("#pick-#{b}") |> render_click()
+    assert has_element?(view, "#pick-#{a}[checked]")
+    refute has_element?(view, "#pick-#{c}[checked]")
+    assert has_element?(view, "#rerun-cases:not([disabled])", "Rerun 2 selected")
+    view |> element("#pick-#{a}") |> render_click()
+    assert has_element?(view, "#rerun-cases", "Rerun 1 selected")
+
+    view |> element("#rerun-cases") |> render_click()
     assert has_element?(view, "[role=alert]", "Connect the model this run used")
 
-    # A completed run has no errors to offer.
-    Eab.Store.write("runs/#{id}/run.json", Map.put(run, "status", "completed"))
-    Eab.Store.index_run(Map.put(run, "status", "completed"))
+    # A running run has nothing to tick.
+    Eab.Store.write("runs/#{id}/run.json", Map.put(run, "status", "running"))
+    Eab.Store.index_run(Map.put(run, "status", "running"))
     {:ok, view, _} = live(build_conn(), "/")
-    refute has_element?(view, "#rerun-errors")
+    refute has_element?(view, "#pick-#{a}")
+    refute has_element?(view, "#rerun-cases")
   end
 
   test "a published series offers its cut-off cases to run again first" do
