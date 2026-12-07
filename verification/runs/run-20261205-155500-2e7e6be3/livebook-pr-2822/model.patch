@@ -1,0 +1,208 @@
+diff --git a/lib/livebook/runtime/evaluator.ex b/lib/livebook/runtime/evaluator.ex
+index 2343b84..1606669 100644
+--- a/lib/livebook/runtime/evaluator.ex
++++ b/lib/livebook/runtime/evaluator.ex
+@@ -464,12 +464,33 @@ defmodule Livebook.Runtime.Evaluator do
+             delete_module(module)
+           end
+ 
++          # Roll back any process dictionary changes made by the failed
++          # evaluation (writes and deletions); the context is the one
++          # in effect before the failed evaluation ran
++          set_pdict(context, state.ignored_pdict_keys)
++
+           result = {:error, kind, error, stacktrace}
+           identifiers_used = :unknown
+           identifiers_defined = %{}
+           identifier_definitions = []
+-          # Empty context
+-          new_context = initial_context()
++
++          # Empty context: the failed evaluation defines nothing, but
++          # its imports and process dictionary entries are those in
++          # effect before the failed evaluation ran
++          new_context = %{
++            context
++            | id: random_long_id(),
++              binding: [],
++              env: %{
++                context.env
++                | aliases: [],
++                  requires: [],
++                  versioned_vars: %{},
++                  context_modules: []
++              },
++              pdict: context.pdict
++          }
++
+           {new_context, result, identifiers_used, identifiers_defined, identifier_definitions}
+       end
+ 
+diff --git a/test/livebook/runtime/evaluator_test.exs b/test/livebook/runtime/evaluator_test.exs
+index 6d2fe89..b515cbc 100644
+--- a/test/livebook/runtime/evaluator_test.exs
++++ b/test/livebook/runtime/evaluator_test.exs
+@@ -549,6 +549,163 @@ defmodule Livebook.Runtime.EvaluatorTest do
+     end
+   end
+ 
++  describe "failed cell state" do
++    test "later evaluations see exactly the earlier successful cells' context",
++         %{evaluator: evaluator} do
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      x = 1
++
++      alias Map, as: M
++
++      import ExUnit.Assertions
++
++      require Integer
++
++      Process.put(:earlier_key, :earlier_value)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedCellState.Earlier do
++        def fun, do: :ok
++      end
++      """, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, _}
++
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      y = 2
++
++      alias Kernel, as: K
++
++      import List
++
++      require Map
++
++      Process.put(:failed_key, :failed_value)
++      Process.delete(:earlier_key)
++
++      defmodule Livebook.Runtime.EvaluatorTest.FailedCellState.Failed do
++        def fun, do: :failed
++      end
++
++      raise "failed"
++      """, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, _, %{errored: true}}
++
++      # The failed cell's module is not left loaded
++      refute Code.ensure_loaded?(Livebook.Runtime.EvaluatorTest.FailedCellState.Failed)
++
++      # The failed cell's process dictionary changes are rolled back
++      {:dictionary, dictionary} = Process.info(evaluator.pid, :dictionary)
++      assert Keyword.get(dictionary, :earlier_key) == :earlier_value
++      refute Keyword.get(dictionary, :failed_key)
++
++      # A later evaluation sees exactly the earlier successful cells' context
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2, :code_1])
++
++      assert {:x, 1} in context.binding
++      refute Keyword.has_key?(context.binding, :y)
++
++      assert context.env.aliases == [{M, Map}]
++
++      assert Integer in context.env.requires
++      refute Map in context.env.requires
++
++      assert Map.keys(context.env.versioned_vars) == [{:x, nil}]
++
++      assert context.env.context_modules == [
++               Livebook.Runtime.EvaluatorTest.FailedCellState.Earlier
++             ]
++
++      assert ExUnit.Assertions in Enum.map(context.env.functions, &elem(&1, 0))
++      assert ExUnit.Assertions in Enum.map(context.env.macros, &elem(&1, 0))
++      refute List in Enum.map(context.env.functions, &elem(&1, 0))
++      refute List in Enum.map(context.env.macros, &elem(&1, 0))
++
++      assert context.pdict == %{earlier_key: :earlier_value}
++
++      # The failed cell's own recorded context (a later evaluation whose only
++      # parent is the failed evaluation) keeps the earlier imports and pdict
++      context = Evaluator.get_evaluation_context(evaluator, [:code_2])
++
++      assert context.binding == []
++      assert context.env.aliases == []
++      assert context.env.versioned_vars == %{}
++      assert context.env.context_modules == []
++      refute List in context.env.requires
++      refute Map in context.env.requires
++      refute Integer in context.env.requires
++
++      assert ExUnit.Assertions in Enum.map(context.env.functions, &elem(&1, 0))
++      assert ExUnit.Assertions in Enum.map(context.env.macros, &elem(&1, 0))
++      refute List in Enum.map(context.env.functions, &elem(&1, 0))
++      refute List in Enum.map(context.env.macros, &elem(&1, 0))
++
++      assert context.pdict == %{earlier_key: :earlier_value}
++    end
++
++    test "a later evaluation still uses earlier imports and pdict after a failed cell",
++         %{evaluator: evaluator} do
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      import ExUnit.Assertions
++      Process.put(:earlier_key, :earlier_value)
++      """, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, _}
++
++      # The failed cell uses the earlier import
++      Evaluator.evaluate_code(evaluator, :elixir, "assert false", :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, _, %{errored: true}}
++
++      # A later evaluation whose only parent is the failed evaluation can
++      # still use the earlier imports and process dictionary values
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      assert true
++      Process.get(:earlier_key)
++      """, :code_3, [:code_2])
++
++      assert_receive {:runtime_evaluation_response, :code_3, %{type: :terminal_text},
++                      %{errored: false}}
++
++      context = Evaluator.get_evaluation_context(evaluator, [:code_3, :code_2])
++
++      assert ExUnit.Assertions in Enum.map(context.env.functions, &elem(&1, 0))
++      assert context.pdict == %{earlier_key: :earlier_value}
++    end
++
++    test "failed cell rolls back process dictionary writes and deletions",
++         %{evaluator: evaluator} do
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      Process.put(:earlier_key, :earlier_value)
++      """, :code_1, [])
++
++      assert_receive {:runtime_evaluation_response, :code_1, _, _}
++
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      Process.put(:failed_key, :failed_value)
++      Process.delete(:earlier_key)
++
++      raise "failed"
++      """, :code_2, [:code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_2, _, %{errored: true}}
++
++      # Keys written or deleted by the failed cell are undone
++      {:dictionary, dictionary} = Process.info(evaluator.pid, :dictionary)
++      assert Keyword.get(dictionary, :earlier_key) == :earlier_value
++      refute Keyword.get(dictionary, :failed_key)
++
++      Evaluator.evaluate_code(evaluator, :elixir, """
++      if Process.get(:failed_key) != nil, do: raise("failed_key was not rolled back")
++      if Process.get(:earlier_key) != :earlier_value, do: raise("earlier_key was rolled back incorrectly")
++      :ok
++      """, :code_3, [:code_2, :code_1])
++
++      assert_receive {:runtime_evaluation_response, :code_3, %{type: :terminal_text},
++                      %{errored: false}}
++    end
++  end
++
+   describe "doctests" do
+     @describetag :with_ebin_path
+ 

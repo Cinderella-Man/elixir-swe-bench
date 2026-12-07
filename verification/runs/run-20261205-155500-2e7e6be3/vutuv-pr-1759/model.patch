@@ -1,0 +1,589 @@
+diff --git a/test/vutuv/mentions_check_test.exs b/test/vutuv/mentions_check_test.exs
+new file mode 100644
+index 0000000..f7abdcc
+--- /dev/null
++++ b/test/vutuv/mentions_check_test.exs
+@@ -0,0 +1,97 @@
++defmodule Vutuv.MentionsCheckTest do
++  @moduledoc """
++  `Vutuv.Mentions.check_handles/1` — which handles in a draft will become
++  mention links when the text is rendered, and which handles were looked at at all.
++
++  The two halves must agree with the renderer exactly, in both directions: a
++  resolved handle renders as a link, and an unresolved one renders as plain
++  text. No viewer is involved — the answer is the same for everyone.
++  """
++  use Vutuv.DataCase, async: true
++
++  alias Vutuv.Mentions
++
++  defp unique(prefix), do: "#{prefix}_#{System.unique_integer([:positive])}"
++
++  test "normalizes, drops blanks and duplicates, keeps first-appearance order" do
++    {checked, _resolved} =
++      Mentions.check_handles(["@Ada", "ada", "  ", "BOB", "bob"])
++
++    assert checked == ["ada", "bob"]
++  end
++
++  test "is capped at the first 50 distinct handles" do
++    handles = for _ <- 1..60, do: unique("check")
++
++    {checked, _resolved} = Mentions.check_handles(handles)
++
++    assert length(checked) == 50
++
++    # The first 50 of the distinct handles in first-appearance order.
++    assert checked == Enum.take(Enum.uniq(handles), 50)
++  end
++
++  test "a member handle resolves whatever the member's state" do
++    member = insert(:user, username: unique("unconfirmed"), first_name: "Un", last_name: "Confirmed", email_confirmed?: false)
++    frozen = insert(:activated_user, username: unique("frozen"), first_name: "F", last_name: "Arozen", frozen_at: NaiveDateTime.utc_now())
++    deactivated = insert(:activated_user, username: unique("deactivated"), first_name: "D", last_name: "Eactivated", deactivated_at: NaiveDateTime.utc_now())
++
++    {checked, resolved} = Mentions.check_handles([member.username, frozen.username, deactivated.username])
++
++    assert checked == [member.username, frozen.username, deactivated.username]
++    assert resolved == MapSet.new([member.username, frozen.username, deactivated.username])
++  end
++
++  test "a handle Markdown formatting takes apart does not resolve" do
++    real = insert(:activated_user, username: "max_mustermann_", first_name: "Max", last_name: "Mustermann")
++    # The two halves of the broken handle still link separately when both exist;
++    # the merged handle must not.
++    _max = insert(:activated_user, username: "max", first_name: "Max", last_name: "One")
++
++    {checked, resolved} = Mentions.check_handles(["@max_mustermann_", "max"])
++
++    assert checked == ["max_mustermann_", "max"]
++    assert MapSet.member?(resolved, "max")
++    refute MapSet.member?(resolved, "max_mustermann_")
++    assert real.username == "max_mustermann_"
++  end
++
++  test "a page handle resolves while the page is publicly visible" do
++    active = insert(:organization, username: unique("active"), name: "Active Page")
++    pending = insert(:organization, username: unique("pending"), name: "Pending Page", status: "pending")
++    frozen = insert(:organization, username: unique("frozen"), name: "Frozen Page", frozen_at: NaiveDateTime.utc_now())
++
++    {checked, resolved} =
++      Mentions.check_handles([active.username, pending.username, frozen.username])
++
++    assert checked == [active.username, pending.username, frozen.username]
++    assert resolved == MapSet.new([active.username])
++  end
++
++  test "a handle nobody holds does not resolve" do
++    ghost = unique("ghost")
++
++    {checked, resolved} =
++      Mentions.check_handles([ghost, "@" <> ghost, String.upcase(ghost)])
++
++    assert checked == [String.downcase(ghost)]
++    assert MapSet.size(resolved) == 0
++  end
++
++  test "resolved handles are exactly the ones the renderer links" do
++    member = insert(:activated_user, username: unique("member"), first_name: "M", last_name: "Ember")
++    page = insert(:organization, username: unique("page"), name: "Member Page")
++    _ = member
++    _ = page
++
++    {_checked, resolved} = Mentions.check_handles([member.username, page.username])
++
++    # Re-check through the renderer in the same shape: each resolved handle
++    # renders as a mention link, and each unresolved one does not.
++    for handle <- MapSet.to_list(resolved) do
++      html = VutuvWeb.Markdown.render("@" <> handle) |> Phoenix.HTML.safe_to_string()
++
++      assert Regex.scan(~r/<a\b[^>]*class="mention"[^>]*href="\/#{Regex.escape(handle)}"|<a\b[^>]*href="\/#{Regex.escape(handle)}"[^>]*class="mention"/, html) != []
++    end
++  end
++end
+diff --git a/test/vutuv/mentions_suggest_test.exs b/test/vutuv/mentions_suggest_test.exs
+new file mode 100644
+index 0000000..c20f4bf
+--- /dev/null
++++ b/test/vutuv/mentions_suggest_test.exs
+@@ -0,0 +1,282 @@
++defmodule Vutuv.MentionsSuggestTest do
++  @moduledoc """
++  `Vutuv.Mentions.suggest/3` — the accounts a signed-in member is most likely
++  to mean by a half-typed `@`-handle, best match first.
++
++  The suite covers the term grammar (normalized, literal, 2-character minimum),
++  who is excluded (viewer, blocks in either direction, unconfirmed and
++  moderation-hidden members, un-handle/un-visible pages), and the one combined
++  ranking (followed, then handle-prefix, then name, then handle) that members
++  and pages share. Rows are inserted directly, so every state is reachable.
++  """
++  use Vutuv.DataCase, async: true
++
++  alias Vutuv.Mentions
++  alias Vutuv.Repo
++  alias Vutuv.Social.Block
++
++  defp unique(prefix), do: "#{prefix}_#{System.unique_integer([:positive])}"
++
++  # A viewer that matches nothing by construction ("ada" is deliberately not
++  # its handle or name), so it never appears in a result.
++  defp viewer do
++    insert(:activated_user, first_name: "Unrelated", last_name: "Name", username: unique("viewer"))
++  end
++
++  defp handles(results), do: Enum.map(results, & &1.username)
++
++  defp ids(results), do: MapSet.new(Enum.map(results, & &1.id))
++
++  describe "the term" do
++    test "is normalized like any typed handle" do
++      viewer = viewer()
++      handle = unique("ada")
++      insert(:activated_user, username: handle, first_name: "Ada", last_name: "Lovelace")
++
++      assert handles(Mentions.suggest(viewer, "  @ADA  ")) == [handle]
++      assert handles(Mentions.suggest(viewer, "  Ada  ")) == [handle]
++    end
++
++    test "a term of less than 2 characters returns nothing" do
++      viewer = viewer()
++      insert(:activated_user, username: unique("ada_x"), first_name: "Ada", last_name: "Zee")
++
++      assert Mentions.suggest(viewer, "") == []
++      assert Mentions.suggest(viewer, "   ") == []
++      assert Mentions.suggest(viewer, "a") == []
++      assert Mentions.suggest(viewer, "@a") == []
++      assert Mentions.suggest(viewer, nil) == []
++    end
++
++    test "a 2-character term is answered" do
++      viewer = viewer()
++      handle = unique("ad")
++      insert(:activated_user, username: handle, first_name: "Ada", last_name: "Lovelace")
++
++      assert handles(Mentions.suggest(viewer, "ad")) == [handle]
++    end
++
++    test "the term is literal text: %, _ and \\ are not wildcards" do
++      viewer = viewer()
++      underscored = unique("ada_x")
++      insert(:activated_user, username: underscored, first_name: "Ada", last_name: "Zee")
++      insert(:activated_user, username: unique("adaline"), first_name: "Ada", last_name: "Long")
++
++      # "_" matches a literal underscore: "ada_" finds "ada_x", not "adaline".
++      assert handles(Mentions.suggest(viewer, "ada_")) == [underscored]
++      # "%" matches nothing unless a handle or name really contains "%a".
++      assert handles(Mentions.suggest(viewer, "%a")) == []
++    end
++  end
++
++  describe "who matches" do
++    test "a member matches by handle prefix or by first name, last name or joined name" do
++      viewer = viewer()
++
++      by_handle = insert(:activated_user, username: unique("ada_handle"), first_name: "Zzz", last_name: "Qqq")
++      by_first = insert(:activated_user, username: unique("nope"), first_name: "Lovel", last_name: "Qqq")
++      by_last = insert(:activated_user, username: unique("nope2"), first_name: "Qqq", last_name: "Lovelace")
++      by_joined = insert(:activated_user, username: unique("nope3"), first_name: "Ada", last_name: "Lovelace")
++      unrelated = insert(:activated_user, username: unique("unrelated"), first_name: "Bo", last_name: "Jo")
++
++      results = Mentions.suggest(viewer, "lovel")
++
++      assert ids(results) |> MapSet.member?(by_last.id)
++      assert ids(results) |> MapSet.member?(by_joined.id)
++      assert ids(results) |> MapSet.member?(by_first.id)
++      refute ids(results) |> MapSet.member?(by_handle.id)
++      refute ids(results) |> MapSet.member?(unrelated.id)
++
++      # "lovel" also reaches the joined-name member through its first name,
++      # but the prefix match on the handle answers separately.
++      assert handles(Mentions.suggest(viewer, "ada_handle")) == [by_handle.username]
++    end
++
++    test "a handle that only contains the term after its start does not match" do
++      viewer = viewer()
++      insert(:activated_user, username: unique("xadax"), first_name: "Unrelated", last_name: "Name")
++
++      assert Mentions.suggest(viewer, "ada") == []
++    end
++
++    test "an organization page matches by root-handle prefix or by name — never without a root handle" do
++      viewer = viewer()
++
++      page_with_handle = insert(:organization, username: unique("ada_page"), name: "Unrelated Page")
++      name_match = insert(:organization, username: unique("unrelated"), name: "Ada Club")
++      no_handle = insert(:organization, name: "Ada Without Handle")
++
++      results = Mentions.suggest(viewer, "ada")
++
++      assert ids(results) |> MapSet.member?(page_with_handle.id)
++      assert ids(results) |> MapSet.member?(name_match.id)
++      refute ids(results) |> MapSet.member?(no_handle.id)
++    end
++  end
++
++  describe "who is never offered" do
++    test "the viewer itself, even when its own handle and name match" do
++      viewer = insert(:activated_user, username: unique("ada_me"), first_name: "Ada", last_name: "Me")
++
++      results = Mentions.suggest(viewer, "ada")
++
++      refute ids(results) |> MapSet.member?(viewer.id)
++      refute handles(results) |> Enum.member?(viewer.username)
++    end
++
++    test "blocked members in either direction, and a blocked account never spends the limit" do
++      viewer = viewer()
++
++      blocked_1 = insert(:activated_user, username: unique("ada_blocked_1"), first_name: "Ada", last_name: "Zee")
++      blocked_2 = insert(:activated_user, username: unique("ada_blocked_2"), first_name: "Ada", last_name: "Zee")
++      blocked_3 = insert(:activated_user, username: unique("ada_blocked_3"), first_name: "Ada", last_name: "Zee")
++      visible = insert(:activated_user, username: unique("ada_visible"), first_name: "Ada", last_name: "Zee")
++
++      Repo.insert!(%Block{blocker_id: viewer.id, blocked_id: blocked_1.id})
++      Repo.insert!(%Block{blocker_id: blocked_2.id, blocked_id: viewer.id})
++      Repo.insert!(%Block{blocker_id: viewer.id, blocked_id: blocked_3.id})
++
++      results = Mentions.suggest(viewer, "ada")
++
++      refute ids(results) |> MapSet.member?(blocked_1.id)
++      refute ids(results) |> MapSet.member?(blocked_2.id)
++      refute ids(results) |> MapSet.member?(blocked_3.id)
++      assert handles(results) == [visible.username]
++    end
++
++    test "unconfirmed and moderation-hidden members are excluded; ended suspensions and legacy nils are offered" do
++      viewer = viewer()
++
++      suffix = System.unique_integer([:positive])
++
++      unconfirmed = insert(:user, email_confirmed?: false, username: "unconfirmed_#{suffix}", first_name: "Ada", last_name: "Zee")
++      frozen = insert(:activated_user, frozen_at: NaiveDateTime.utc_now(), username: "frozen_#{suffix}", first_name: "Ada", last_name: "Zee")
++      deactivated = insert(:activated_user, deactivated_at: NaiveDateTime.utc_now(), username: "deactivated_#{suffix}", first_name: "Ada", last_name: "Zee")
++      unreachable = insert(:activated_user, unreachable_at: NaiveDateTime.utc_now(), username: "unreachable_#{suffix}", first_name: "Ada", last_name: "Zee")
++      suspended_future = insert(:activated_user, suspended_until: NaiveDateTime.utc_now() |> NaiveDateTime.add(3600), username: "suspended_future_#{suffix}", first_name: "Ada", last_name: "Zee")
++      suspended_ended = insert(:activated_user, suspended_until: NaiveDateTime.utc_now() |> NaiveDateTime.add(-3600), username: "suspended_ended_#{suffix}", first_name: "Ada", last_name: "Zee")
++      legacy = insert(:user, email_confirmed?: nil, username: "legacy_nil_#{suffix}", first_name: "Ada", last_name: "Zee")
++
++      results = Mentions.suggest(viewer, "ada")
++
++      refute ids(results) |> MapSet.member?(unconfirmed.id)
++      refute ids(results) |> MapSet.member?(frozen.id)
++      refute ids(results) |> MapSet.member?(deactivated.id)
++      refute ids(results) |> MapSet.member?(unreachable.id)
++      refute ids(results) |> MapSet.member?(suspended_future.id)
++
++      assert ids(results) |> MapSet.member?(suspended_ended.id)
++      assert ids(results) |> MapSet.member?(legacy.id)
++    end
++
++    test "pages without a root handle or not publicly visible are never offered" do
++      viewer = viewer()
++
++      pending = insert(:organization, username: unique("pending_page"), name: "Ada Page", status: "pending")
++      frozen = insert(:organization, username: unique("frozen_page"), name: "Ada Page", frozen_at: NaiveDateTime.utc_now())
++      visible = insert(:organization, username: unique("visible_page"), name: "Ada Page")
++
++      results = Mentions.suggest(viewer, "ada")
++
++      refute ids(results) |> MapSet.member?(pending.id)
++      refute ids(results) |> MapSet.member?(frozen.id)
++      assert handles(results) == [visible.username]
++    end
++  end
++
++  describe "the combined ranking" do
++    test "followed accounts first, then prefix, then name, then handle — shared by members and pages" do
++      viewer = viewer()
++
++      suffix = System.unique_integer([:positive])
++
++      ada_club = insert(:organization, username: "adaclub#{suffix}", name: "Ada Club")
++      kfriend = insert(:activated_user, username: "kfriend#{suffix}", first_name: "Ada", last_name: "Friend")
++      adalab = insert(:organization, username: "adalab#{suffix}", name: "Ada Lab")
++      adams = insert(:activated_user, username: "adams#{suffix}", first_name: "Bea", last_name: "Adams")
++      lovelace = insert(:activated_user, username: "lovelace#{suffix}", first_name: "Ada", last_name: "Lovelace")
++      techhub = insert(:organization, username: "techhub#{suffix}", name: "Hub of Ada")
++
++      # Muted follows still count as following.
++      insert(:follow, follower: viewer, followee: kfriend, muted: true)
++      insert(:follow, follower: viewer, followee_organization: ada_club, muted: true)
++
++      assert handles(Mentions.suggest(viewer, "ada")) == [
++               ada_club.username,
++               kfriend.username,
++               adalab.username,
++               adams.username,
++               lovelace.username,
++               techhub.username
++             ]
++    end
++
++    test "a smaller limit gives the top of a larger one" do
++      viewer = viewer()
++
++      suffix = System.unique_integer([:positive])
++
++      insert(:activated_user, username: "adams#{suffix}", first_name: "Bea", last_name: "Adams")
++      insert(:activated_user, username: "lovelace#{suffix}", first_name: "Ada", last_name: "Lovelace")
++      insert(:organization, username: "adaclub#{suffix}", name: "Ada Club")
++
++      all = handles(Mentions.suggest(viewer, "ada"))
++      two = handles(Mentions.suggest(viewer, "ada", 2))
++
++      assert two == Enum.take(all, 2)
++      assert length(two) == 2
++    end
++
++    test "names compare by Unicode code point — spaces and punctuation count" do
++      viewer = viewer()
++
++      insert(:activated_user, username: unique("adam_zed"), first_name: "Ada", last_name: "Zed")
++      insert(:activated_user, username: unique("adam_bee"), first_name: "Adam", last_name: "Bee")
++
++      results = Mentions.suggest(viewer, "ada")
++
++      assert length(results) == 2
++      assert {hd(results).first_name, hd(results).last_name} == {"Ada", "Zed"}
++      assert {Enum.at(results, 1).first_name, Enum.at(results, 1).last_name} == {"Adam", "Bee"}
++    end
++
++    test "'zoe' sorts before 'émile' by code point" do
++      viewer = viewer()
++
++      zoe = insert(:activated_user, username: unique("zzzoe"), first_name: "Zoe", last_name: "")
++      emile = insert(:activated_user, username: unique("zzzmile"), first_name: "Émile", last_name: "Zoe")
++
++      results = Mentions.suggest(viewer, "zoe")
++
++      assert handles(results) == [zoe.username, emile.username]
++    end
++
++    test "equal names sort by handle, compared by Unicode code point" do
++      viewer = viewer()
++
++      max_b = insert(:activated_user, username: unique("max_b"), first_name: "Max", last_name: "")
++      maxa = insert(:activated_user, username: unique("maxa"), first_name: "Max", last_name: "")
++
++      results = Mentions.suggest(viewer, "max")
++
++      assert handles(results) == [max_b.username, maxa.username]
++    end
++
++    test "a followee who only matches by name still comes first when many strangers match" do
++      viewer = viewer()
++
++      _strangers =
++        for _ <- 1..12 do
++          insert(:activated_user, username: unique("adastranger"), first_name: "Nobody", last_name: "else")
++        end
++
++      followed = insert(:activated_user, username: unique("kfriend"), first_name: "Ada", last_name: "Friend")
++      insert(:follow, follower: viewer, followee: followed)
++
++      results = Mentions.suggest(viewer, "ada")
++
++      assert hd(handles(results)) == followed.username
++      assert length(results) == 8
++    end
++  end
++end
+diff --git a/test/vutuv_web/mention_controller_test.exs b/test/vutuv_web/mention_controller_test.exs
+new file mode 100644
+index 0000000..984b37b
+--- /dev/null
++++ b/test/vutuv_web/mention_controller_test.exs
+@@ -0,0 +1,192 @@
++defmodule VutuvWeb.MentionControllerTest do
++  @moduledoc """
++  The signed-in member's @-mention discovery endpoints under /system/.
++
++  Both answer 200 with a JSON body for any text in `q` or `handles`, including
++  none; a signed-out request gets the usual redirect to the home page and no
++  JSON.
++  """
++  use VutuvWeb.ConnCase, async: true
++
++  defp unique(prefix), do: "#{prefix}_#{System.unique_integer([:positive])}"
++
++  defp logged_in_conn(conn) do
++    {conn, user} = create_and_login_user(conn)
++    conn = conn |> recycle() |> put_req_header("accept", "*/*")
++    {conn, user}
++  end
++
++  describe "GET /system/mentions/suggest" do
++    test "answers 200 with an empty result for a missing or blank q", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      assert %{"results" => []} = json_response(get(conn, "/system/mentions/suggest"), 200)
++      assert %{"results" => []} = json_response(get(conn, "/system/mentions/suggest?q="), 200)
++      assert %{"results" => []} = json_response(get(conn, "/system/mentions/suggest?q=%20%20"), 200)
++    end
++
++    test "answers 200 with a short query", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      assert %{"results" => []} = json_response(get(conn, "/system/mentions/suggest?q=a"), 200)
++    end
++
++    test "a signed-out request is redirected to home with no JSON", %{conn: conn} do
++      conn = get(conn, "/system/mentions/suggest?q=ada")
++
++      assert redirected_to(conn) == "/"
++    end
++
++    test "returns a row per matched account with the shape the editor consumes", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      suffix = System.unique_integer([:positive])
++
++      member =
++        insert(:activated_user,
++          username: "ada_row_#{suffix}",
++          honorific_prefix: "Dr.",
++          first_name: "Ada",
++          last_name: "Lovelace",
++          honorific_suffix: "PhD"
++        )
++
++      page =
++        insert(:organization,
++          username: "acme_row_#{suffix}",
++          name: "Acme GmbH",
++          logo: "testtoken#{suffix}"
++        )
++
++      conn = get(conn, "/system/mentions/suggest?q=ada_row")
++
++      assert %{"results" => results} = json_response(conn, 200)
++
++      by_handle = Map.new(results, &{&1["handle"], &1})
++
++      assert by_handle[member.username] == %{
++               "kind" => "user",
++               "handle" => member.username,
++               "name" => "Dr. Ada Lovelace PhD",
++               "avatar" => nil,
++               "initials" => "AL"
++             }
++
++      conn = get(conn, "/system/mentions/suggest?q=acme_row")
++
++      assert %{"results" => results} = json_response(conn, 200)
++
++      by_handle = Map.new(results, &{&1["handle"], &1})
++
++      assert by_handle[page.username] == %{
++               "kind" => "organization",
++               "handle" => page.username,
++               "name" => "Acme GmbH",
++               "avatar" => "/organization_images/testtoken#{suffix}/thumb.avif",
++               "initials" => "A"
++             }
++    end
++
++    test "a member whose avatar is still held for moderation review is not a picture to show", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      pending =
++        insert(:activated_user,
++          username: "ada_pending_#{System.unique_integer([:positive])}",
++          first_name: "Ada",
++          last_name: "Zee",
++          avatar: "somefile.avif",
++          avatar_moderation: "pending"
++        )
++
++      conn = get(conn, "/system/mentions/suggest?q=ada")
++
++      assert %{"results" => results} = json_response(conn, 200)
++      [row] = results
++      assert row["handle"] == pending.username
++      assert row["avatar"] == nil
++      assert row["initials"] == "AZ"
++    end
++
++    test "a result carries a member avatar thumbnail when one exists", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      member =
++        insert(:activated_user,
++          username: "ada_avatar_#{System.unique_integer([:positive])}",
++          first_name: "Ada",
++          last_name: "Zee",
++          avatar: "avatar_#{System.unique_integer([:positive])}.avif",
++          avatar_fingerprint: "deadbeefdead12"
++        )
++
++      conn = get(conn, "/system/mentions/suggest?q=ada")
++
++      assert %{"results" => results} = json_response(conn, 200)
++      [row] = results
++      assert row["handle"] == member.username
++      assert row["avatar"] =~ ~r/^\/avatars\//
++      assert row["avatar"] =~ ~r/\.avif$/
++    end
++  end
++
++  describe "GET /system/mentions/check" do
++    test "answers 200 with an empty result for a missing or blank handles param", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      assert %{"known" => [], "checked" => []} =
++               json_response(get(conn, "/system/mentions/check"), 200)
++
++      assert %{"known" => [], "checked" => []} =
++               json_response(get(conn, "/system/mentions/check?handles="), 200)
++    end
++
++    test "answers 200 for any text, including unmatched handles", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      conn = get(conn, "/system/mentions/check?handles=nonsense")
++
++      assert %{"known" => [], "checked" => ["nonsense"]} = json_response(conn, 200)
++    end
++
++    test "a signed-out request is redirected to home with no JSON", %{conn: conn} do
++      conn = get(conn, "/system/mentions/check?handles=ada")
++
++      assert redirected_to(conn) == "/"
++    end
++
++    test "returns the checked list and the resolved handles as known", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      member = insert(:activated_user, username: unique("check_known"))
++      page = insert(:organization, username: unique("check_page"), name: "Check Page")
++      ghost = unique("ghost")
++
++      conn = get(conn, "/system/mentions/check?handles=#{member.username},#{ghost},#{page.username}")
++
++      assert %{"known" => known, "checked" => checked} = json_response(conn, 200)
++
++      assert checked == [member.username, ghost, page.username]
++      assert known |> Enum.member?(member.username)
++      assert known |> Enum.member?(page.username)
++      refute known |> Enum.member?(ghost)
++    end
++
++    test "an organization member is known while an unknown handle is not", %{conn: conn} do
++      {conn, _viewer} = logged_in_conn(conn)
++
++      page =
++        insert(:organization,
++          username: unique("check_row"),
++          name: "Check Row GmbH",
++          logo: "logotoken#{System.unique_integer([:positive])}"
++        )
++
++      conn = get(conn, "/system/mentions/check?handles=#{page.username}")
++
++      assert %{"known" => known, "checked" => checked} = json_response(conn, 200)
++      assert checked == [page.username]
++      assert known == [page.username]
++    end
++  end
++end

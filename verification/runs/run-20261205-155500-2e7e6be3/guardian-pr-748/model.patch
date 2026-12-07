@@ -1,0 +1,1102 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index eaea1db..976b5d6 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,25 @@
+ 
+ ## Unreleased
+ 
++* `:secret` in the verify plugs (`Guardian.Plug.VerifyHeader`, `Guardian.Plug.VerifySession` and
++  `Guardian.Plug.VerifyCookie`), `Guardian.Plug.SlidingCookie` and the issuing functions
++  (`Guardian.Plug.sign_in/5`, `remember_me/5` and `remember_me_from_token/5`, including their
++  implementation-module `MyApp.Guardian.Plug` wrappers) now accepts a one-argument function that
++  is called with the connection and whose return value is used as the secret for the operation,
++  resolved once per verify call. The `:refresh_from_cookie` option keeps its own `:secret` option
++  and does not inherit the plug's `:secret`. The function form works when the plug is declared in a
++  compiled pipeline with a remote capture (e.g. `plug Guardian.Plug.VerifyHeader, secret: &MyApp.Secrets.for_conn/1`).
++  `Guardian.Plug.resolve_secret/2` is public so custom plugs can offer the same option.
++* An explicit `:secret` that is `nil`, or that resolves to `nil`, no longer falls back to
++  the implementation module's configured `:secret_key`. It now fails closed and reports
++  `:secret_not_found`: verify plugs halt with `{:invalid_token, :secret_not_found}`, issuing
++  functions issue nothing and report `{:unauthenticated, {:error, :secret_not_found}}` to the
++  error handler (or raise `Guardian.Plug.UnauthenticatedError`), `Guardian.Plug.SlidingCookie`
++  leaves the request unchanged, and `Guardian` API calls (and `Guardian.Token.Jwt.decode_token/3`)
++  return `{:error, :secret_not_found}`. A custom `secret_fetcher` receives the explicit `nil`, the
++  `nil` returned by a one-argument function, or the unresolved `{module, function, args}` tuple and
++  decides the outcome.
++
+ ## v2.4.1
+ 
+ ### Security
+diff --git a/lib/guardian/plug.ex b/lib/guardian/plug.ex
+index 637f83f..6179c4a 100644
+--- a/lib/guardian/plug.ex
++++ b/lib/guardian/plug.ex
+@@ -35,6 +35,12 @@ if Code.ensure_loaded?(Plug) do
+ 
+     If there is a session present the token will be stored in the session
+     to provide traditional session based authentication.
++
++    The `:secret` option may be a static value (string, JWK map or %JOSE.JWK{}),
++    a `{module, function, args}` tuple, or a one-argument function called with
++    the connection. An omitted `:secret` uses the implementation module's
++    configured `:secret_key`; an explicit `nil` or a `nil` resolution fails
++    closed and never falls back to `:secret_key`.
+     """
+ 
+     defmodule UnauthenticatedError do
+@@ -99,6 +105,40 @@ if Code.ensure_loaded?(Plug) do
+       end
+     end
+ 
++    @doc """
++    Resolves the `:secret` option of the given options for the request.
++
++    If `:secret` is a one-argument function, it is called with the connection
++    and the result replaces the function in the returned options. If that
++    result is `nil`, `:secret` stays in the options with the value `nil`.
++
++    Options without `:secret`, or with a static or `{module, function, args}`
++    secret, are returned unchanged. A `:secret` function of any other arity
++    raises `ArgumentError`.
++
++    Exceptions raised inside a `:secret` function propagate to the caller.
++    """
++    @spec resolve_secret(Plug.Conn.t(), Guardian.options()) :: Guardian.options()
++    def resolve_secret(conn, opts) when is_list(opts) do
++      if Keyword.has_key?(opts, :secret) do
++        case Keyword.get(opts, :secret) do
++          secret when is_function(secret, 1) ->
++            Keyword.put(opts, :secret, secret.(conn))
++
++          secret when is_function(secret) ->
++            {:arity, arity} = :erlang.fun_info(secret, :arity)
++
++            raise ArgumentError,
++              ":secret function must have arity 1, got #{arity}"
++
++          _secret ->
++            opts
++        end
++      else
++        opts
++      end
++    end
++
+     def session_active?(conn) do
+       key = :second |> System.os_time() |> to_string()
+       get_session(conn, key) == nil
+@@ -202,6 +242,8 @@ if Code.ensure_loaded?(Plug) do
+ 
+     @spec sign_in(Plug.Conn.t(), module, any, Guardian.Token.claims(), Guardian.options()) :: Plug.Conn.t()
+     def sign_in(conn, impl, resource, claims \\ %{}, opts \\ []) do
++      opts = resolve_secret(conn, opts)
++
+       with {:ok, token, full_claims} <- Guardian.encode_and_sign(impl, resource, claims, opts),
+            {:ok, conn} <- add_data_to_conn(conn, resource, token, full_claims, opts),
+            {:ok, conn} <- returning_tuple({impl, :after_sign_in, [conn, resource, token, full_claims, opts]}) do
+@@ -268,7 +310,7 @@ if Code.ensure_loaded?(Plug) do
+ 
+     @spec remember_me(Plug.Conn.t(), module, any, Guardian.Token.claims(), Guardian.options()) :: Plug.Conn.t()
+     def remember_me(conn, mod, resource, claims \\ %{}, opts \\ []) do
+-      opts = Keyword.put_new(opts, :token_type, "refresh")
++      opts = resolve_secret(conn, opts |> Keyword.put_new(:token_type, "refresh"))
+       key = fetch_token_key(conn, opts)
+ 
+       case Guardian.encode_and_sign(mod, resource, claims, opts) do
+@@ -289,6 +331,7 @@ if Code.ensure_loaded?(Plug) do
+           ) :: Plug.Conn.t()
+     def remember_me_from_token(conn, mod, token, claims_to_check \\ %{}, opts \\ []) do
+       token_type = Keyword.get(opts, :token_type, "refresh")
++      opts = resolve_secret(conn, opts)
+       key = fetch_token_key(conn, opts)
+ 
+       with {:ok, claims} <- Guardian.decode_and_verify(mod, token, claims_to_check, opts),
+diff --git a/lib/guardian/plug/sliding_cookie.ex b/lib/guardian/plug/sliding_cookie.ex
+index ea6cfee..908bdaa 100644
+--- a/lib/guardian/plug/sliding_cookie.ex
++++ b/lib/guardian/plug/sliding_cookie.ex
+@@ -51,6 +51,12 @@ if Code.ensure_loaded?(Plug) do
+ 
+     Options:
+ 
++    * `secret` - The secret used both to verify the current cookie and to sign
++      its replacement. May be a static value (string, JWK map or `%JOSE.JWK{}`),
++      a `{module, function, args}` tuple or a one-argument function called with
++      the connection. An omitted `:secret` uses the configured `:secret_key`;
++      an explicit `nil` or a `nil` resolution fails closed and never falls back
++      to `:secret_key`.
+     * `:key` - The location of the token (default `:default`)
+     * `:sliding_cookie` - The minimum TTL remaining after which a replacement
+       will be issued. Defaults to configured values.
+@@ -84,6 +90,7 @@ if Code.ensure_loaded?(Plug) do
+     def call(conn, opts) do
+       with {:ok, token} <- find_token_from_cookies(conn, opts),
+            module <- Pipeline.fetch_module!(conn, opts),
++           opts <- Guardian.Plug.resolve_secret(conn, opts),
+            {:ok, ttl_softlimit} <- sliding_window(module, opts),
+            {:ok, %{"exp" => exp} = claims} <- decode_and_verify(module, token, %{}, opts),
+            {:ok, resource} <- module.resource_from_claims(claims),
+diff --git a/lib/guardian/plug/verify_cookie.ex b/lib/guardian/plug/verify_cookie.ex
+index 729794a..6358086 100644
+--- a/lib/guardian/plug/verify_cookie.ex
++++ b/lib/guardian/plug/verify_cookie.ex
+@@ -39,6 +39,12 @@ if Code.ensure_loaded?(Plug) do
+ 
+     Options:
+ 
++    * `secret` - The secret used both to verify the refresh cookie and to sign the
++      access token it is exchanged for. May be a static value (string, JWK map
++      or `%JOSE.JWK{}`), a `{module, function, args}` tuple or a one-argument
++      function called with the connection. An omitted `:secret` uses the
++      configured `:secret_key`; an explicit `nil` or a `nil` resolution fails
++      closed and never falls back to `:secret_key`.
+     * `:key` - The location of the token (default `:default`)
+     * `:exchange_from` - The type of the cookie (default `"refresh"`)
+     * `:exchange_to` - The type of token to provide. Defaults to the
+@@ -77,6 +83,7 @@ if Code.ensure_loaded?(Plug) do
+            {:ok, token} <- find_token_from_cookies(conn, opts),
+            module <- Pipeline.fetch_module!(conn, opts),
+            key <- storage_key(conn, opts),
++           opts <- Guardian.Plug.resolve_secret(conn, opts),
+            exchange_from <-
+              Keyword.get(opts, :exchange_from, "refresh"),
+            default_type <- module.default_token_type(),
+diff --git a/lib/guardian/plug/verify_header.ex b/lib/guardian/plug/verify_header.ex
+index 3fe88a0..b0b17ef 100644
+--- a/lib/guardian/plug/verify_header.ex
++++ b/lib/guardian/plug/verify_header.ex
+@@ -29,6 +29,11 @@ if Code.ensure_loaded?(Plug) do
+ 
+     Options:
+ 
++    * `secret` - The secret used to verify the token. May be a static value
++      (string, JWK map or `%JOSE.JWK{}`), a `{module, function, args}` tuple or
++      a one-argument function called with the connection. An omitted `:secret`
++      uses the configured `:secret_key`; an explicit `nil` or a `nil`
++      resolution fails closed and never falls back to `:secret_key`.
+     * `claims` - The literal claims to check to ensure that a token is valid
+     * `max_age` - If the token has an "auth_time" claim, check it is not older than the maximum age.
+     * `header_name` - The name of the header to search for a token. Defaults to `authorization`.
+@@ -89,7 +94,13 @@ if Code.ensure_loaded?(Plug) do
+            module <- Pipeline.fetch_module!(conn, opts),
+            claims_to_check <- Keyword.get(opts, :claims, %{}),
+            key <- storage_key(conn, opts),
+-           {:ok, claims} <- Guardian.decode_and_verify(module, token, claims_to_check, opts) do
++           {:ok, claims} <-
++             Guardian.decode_and_verify(
++               module,
++               token,
++               claims_to_check,
++               Guardian.Plug.resolve_secret(conn, opts)
++             ) do
+         conn
+         |> Guardian.Plug.put_current_token(token, key: key)
+         |> Guardian.Plug.put_current_claims(claims, key: key)
+diff --git a/lib/guardian/plug/verify_session.ex b/lib/guardian/plug/verify_session.ex
+index 9260bed..5bc4fc7 100644
+--- a/lib/guardian/plug/verify_session.ex
++++ b/lib/guardian/plug/verify_session.ex
+@@ -30,6 +30,11 @@ if Code.ensure_loaded?(Plug) do
+ 
+     Options:
+ 
++    * `secret` - The secret used to verify the token. May be a static value
++      (string, JWK map or `%JOSE.JWK{}`), a `{module, function, args}` tuple or
++      a one-argument function called with the connection. An omitted `:secret`
++      uses the configured `:secret_key`; an explicit `nil` or a `nil`
++      resolution fails closed and never falls back to `:secret_key`.
+     * `:refresh_from_cookie` - Looks for and validates a token found in the request cookies. (default `false`)
+ 
+     Refresh from cookie option
+@@ -69,7 +74,13 @@ if Code.ensure_loaded?(Plug) do
+            module <- Pipeline.fetch_module!(conn, opts),
+            claims_to_check <- Keyword.get(opts, :claims, %{}),
+            key <- storage_key(conn, opts),
+-           {:ok, claims} <- Guardian.decode_and_verify(module, token, claims_to_check, opts) do
++           {:ok, claims} <-
++             Guardian.decode_and_verify(
++               module,
++               token,
++               claims_to_check,
++               Guardian.Plug.resolve_secret(conn, opts)
++             ) do
+         conn
+         |> Guardian.Plug.put_current_token(token, key: key)
+         |> Guardian.Plug.put_current_claims(claims, key: key)
+diff --git a/lib/guardian/token/jwt.ex b/lib/guardian/token/jwt.ex
+index dac5988..dc6e945 100644
+--- a/lib/guardian/token/jwt.ex
++++ b/lib/guardian/token/jwt.ex
+@@ -210,24 +210,30 @@ defmodule Guardian.Token.Jwt do
+     use Guardian.Token.Jwt.SecretFetcher
+ 
+     def fetch_signing_secret(mod, opts) do
+-      secret = Keyword.get(opts, :secret)
+-      secret = Config.resolve_value(secret) || apply(mod, :config, [:secret_key])
+-
+-      case secret do
++      case fetch_secret(mod, opts) do
+         nil -> {:error, :secret_not_found}
+         val -> {:ok, val}
+       end
+     end
+ 
+     def fetch_verifying_secret(mod, _token_headers, opts) do
+-      secret = Keyword.get(opts, :secret)
+-      secret = Config.resolve_value(secret) || mod.config(:secret_key)
+-
+-      case secret do
++      case fetch_secret(mod, opts) do
+         nil -> {:error, :secret_not_found}
+         val -> {:ok, val}
+       end
+     end
++
++    # An explicit `:secret` (even `nil`, or an `{m, f, a}` that resolves to
++    # `nil`) means the secret was looked up for this operation: it must not
++    # fall back to the configured `:secret_key`. Only an omitted `:secret`
++    # uses `:secret_key`.
++    defp fetch_secret(mod, opts) do
++      if Keyword.has_key?(opts, :secret) do
++        opts[:secret] |> Config.resolve_value()
++      else
++        apply(mod, :config, [:secret_key])
++      end
++    end
+   end
+ 
+   @doc """
+@@ -254,6 +260,9 @@ defmodule Guardian.Token.Jwt do
+   The signing secret will be found first from the options.
+   If not specified the secret key from the configuration will be used.
+ 
++  An explicit `:secret` (even `nil`) never falls back to `:secret_key`;
++  when a secret is not found, `{:error, :secret_not_found}` is returned.
++
+   Configuration:
+ 
+   * `secret_key` The secret key to use for signing
+@@ -332,6 +341,7 @@ defmodule Guardian.Token.Jwt do
+         {false, _, _} -> {:error, :invalid_token}
+       end
+     else
++      {:error, :secret_not_found} = err -> err
+       _ -> {:error, :invalid_token}
+     end
+   end
+diff --git a/test/guardian/plug/per_request_secret_test.exs b/test/guardian/plug/per_request_secret_test.exs
+new file mode 100644
+index 0000000..be9a52f
+--- /dev/null
++++ b/test/guardian/plug/per_request_secret_test.exs
+@@ -0,0 +1,809 @@
++defmodule Guardian.Plug.PerRequestSecretTest do
++  @moduledoc false
++
++  import Plug.Test
++  import Plug.Conn
++
++  use ExUnit.Case, async: true
++
++  alias Guardian.Plug.Pipeline
++
++  defmodule Secrets do
++    @moduledoc false
++
++    def for_conn(conn), do: conn.assigns[:tenant_secret]
++
++    def counting_secret(conn) do
++      send(self(), :secret_called)
++      conn.assigns[:tenant_secret]
++    end
++
++    def refresh_secret(_conn) do
++      send(self(), :refresh_called)
++      "k-a"
++    end
++
++    def raise_secret(_conn), do: raise("secret boom")
++
++    def arity_zero, do: "k-a"
++
++    def arity_two(_a, _b), do: "k-a"
++
++    def arity_three(_a, _b, _c), do: "k-a"
++  end
++
++  defmodule Handler do
++    @moduledoc false
++
++    import Plug.Conn
++
++    @behaviour Guardian.Plug.ErrorHandler
++
++    @impl Guardian.Plug.ErrorHandler
++    def auth_error(conn, {type, reason}, _opts) do
++      send_resp(conn, 401, inspect({type, reason}))
++    end
++  end
++
++  defmodule Impl do
++    @moduledoc false
++
++    use Guardian,
++      otp_app: :guardian,
++      token_module: Guardian.Token.Jwt,
++      issuer: "MyApp",
++      secret_key: "default-secret-key",
++      allowed_algos: ["HS512"],
++      ttl: {1, :day}
++
++    def subject_for_token(%{id: id}, _claims), do: {:ok, "User:#{id}"}
++    def resource_from_claims(%{"sub" => "User:" <> sub}), do: {:ok, %{id: sub}}
++
++    def no_secret, do: nil
++
++    def sliding_cookie(_claims, _resource, _opts), do: {:ok, %{"new" => "claim"}}
++  end
++
++  defmodule InspectorFetcher do
++    @moduledoc false
++
++    use Guardian.Token.Jwt.SecretFetcher
++
++    def fetch_signing_secret(_mod, opts) do
++      send(self(), {:fetch_signing_secret, Keyword.get(opts, :secret)})
++      {:ok, "k-inspector"}
++    end
++
++    def fetch_verifying_secret(_mod, _headers, opts) do
++      send(self(), {:fetch_verifying_secret, Keyword.get(opts, :secret)})
++      {:ok, "k-inspector"}
++    end
++  end
++
++  defmodule InspectableImpl do
++    @moduledoc false
++
++    use Guardian,
++      otp_app: :guardian,
++      token_module: Guardian.Token.Jwt,
++      issuer: "MyApp",
++      secret_key: "default-secret-key",
++      allowed_algos: ["HS512"],
++      secret_fetcher: InspectorFetcher
++
++    def subject_for_token(%{id: id}, _claims), do: {:ok, "User:#{id}"}
++    def resource_from_claims(%{"sub" => "User:" <> sub}), do: {:ok, %{id: sub}}
++  end
++
++  defmodule CompiledPipeline do
++    @moduledoc false
++
++    use Plug.Builder
++
++    plug Guardian.Plug.VerifyHeader, secret: &Guardian.Plug.PerRequestSecretTest.Secrets.for_conn/1
++  end
++
++  @resource %{id: "bobby"}
++
++  defp put_pipeline(conn) do
++    conn
++    |> Pipeline.put_module(Impl)
++    |> Pipeline.put_error_handler(Handler)
++  end
++
++  describe "resolve_secret/2" do
++    test "resolves a one-argument function and replaces the secret" do
++      conn = conn(:get, "/") |> assign(:tenant_secret, "k-a")
++
++      opts = Guardian.Plug.resolve_secret(conn, secret: &Secrets.for_conn/1, other: true)
++
++      assert opts[:secret] == "k-a"
++      assert Keyword.get(opts, :other) == true
++    end
++
++    test "keeps :secret with value nil if the function returns nil" do
++      conn = conn(:get, "/")
++
++      opts = Guardian.Plug.resolve_secret(conn, secret: &Secrets.for_conn/1)
++
++      assert Keyword.has_key?(opts, :secret)
++      assert opts[:secret] == nil
++    end
++
++    test "leaves static and {m, f, a} secrets unchanged" do
++      conn = conn(:get, "/")
++
++      assert Guardian.Plug.resolve_secret(conn, secret: "k-a")[:secret] == "k-a"
++
++      tuple = {Impl, :config, [:secret_key]}
++      assert Guardian.Plug.resolve_secret(conn, secret: tuple)[:secret] == tuple
++
++      assert Guardian.Plug.resolve_secret(conn, secret: nil)[:secret] == nil
++
++      assert Guardian.Plug.resolve_secret(conn, []) == []
++    end
++
++    test "raises ArgumentError for a :secret function of another arity" do
++      conn = conn(:get, "/")
++
++      assert_raise ArgumentError, fn ->
++        Guardian.Plug.resolve_secret(conn, secret: &Secrets.arity_zero/0)
++      end
++
++      assert_raise ArgumentError, fn ->
++        Guardian.Plug.resolve_secret(conn, secret: &Secrets.arity_two/2)
++      end
++
++      assert_raise ArgumentError, fn ->
++        Guardian.Plug.resolve_secret(conn, secret: &Secrets.arity_three/3)
++      end
++    end
++  end
++
++  describe "VerifyHeader" do
++    setup do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource, %{}, secret: "k-a")
++      {:ok, %{token: token}}
++    end
++
++    test "accepts a per-request secret function", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.for_conn/1)
++
++      refute conn.halted
++      assert Guardian.Plug.current_token(conn) == ctx.token
++      assert %{"sub" => "User:bobby"} = Guardian.Plug.current_claims(conn)
++    end
++
++    test "calls the secret function exactly once per plug call", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.counting_secret/1)
++
++      assert_received :secret_called
++      refute_received :secret_called
++      assert Guardian.Plug.current_token(conn) == ctx.token
++    end
++
++    test "does not call the secret function when no token is found" do
++      conn =
++        :get
++        |> conn("/")
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.counting_secret/1)
++
++      refute_received :secret_called
++      refute conn.halted
++      assert Guardian.Plug.current_token(conn) == nil
++    end
++
++    test "an explicit nil secret fails closed" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource)
++
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", token)
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:invalid_token, :secret_not_found})
++      assert Guardian.Plug.current_token(conn) == nil
++      assert Guardian.Plug.current_claims(conn) == nil
++    end
++
++    test "a secret function returning nil fails closed", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.for_conn/1)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:invalid_token, :secret_not_found})
++      assert Guardian.Plug.current_token(conn) == nil
++    end
++
++    test "a mismatched per-request secret is an ordinary verification failure", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> assign(:tenant_secret, "k-b")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.for_conn/1)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:invalid_token, :invalid_token})
++      assert Guardian.Plug.current_token(conn) == nil
++    end
++
++    test "raises ArgumentError for a secret function of another arity", ctx do
++      assert_raise ArgumentError, fn ->
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.arity_two/2)
++      end
++    end
++
++    test "exceptions raised inside the secret function propagate", ctx do
++      assert_raise RuntimeError, "secret boom", fn ->
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(secret: &Secrets.raise_secret/1)
++      end
++    end
++
++    test "works in a compiled pipeline with a remote capture", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", "Bearer " <> ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> CompiledPipeline.call([])
++
++      refute conn.halted
++      assert Guardian.Plug.current_token(conn) == ctx.token
++      assert %{"sub" => "User:bobby"} = Guardian.Plug.current_claims(conn)
++    end
++
++    test "a secret is not inherited by :refresh_from_cookie" do
++      {:ok, refresh_token, _claims} = Impl.encode_and_sign(@resource, %{}, token_type: "refresh", secret: "k-a")
++      {:ok, header_token, _claims} = Impl.encode_and_sign(@resource, %{}, secret: "k-a")
++
++      conn =
++        :get
++        |> conn("/")
++        |> assign(:tenant_secret, "k-b")
++        |> put_req_cookie("guardian_default_token", refresh_token)
++        |> put_req_header("authorization", header_token)
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(
++          secret: &Secrets.for_conn/1,
++          refresh_from_cookie: [secret: &Secrets.refresh_secret/1]
++        )
++
++      refute conn.halted
++
++      assert new_token = Guardian.Plug.current_token(conn)
++      assert {:ok, %{"typ" => "access"}} = Impl.decode_and_verify(new_token, %{}, secret: "k-a")
++
++      # the header verification used the per-request secret (k-b, invalid), the
++      # refresh used its own (k-a)
++      assert_received :refresh_called
++    end
++
++    test "failures hand the request to the cookie refresh, which decides the outcome", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_header("authorization", ctx.token)
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyHeader.call(
++          secret: &Secrets.for_conn/1,
++          refresh_from_cookie: [secret: &Secrets.for_conn/1]
++        )
++
++      # no refresh cookie: the request continues unauthenticated, handler is not called
++      refute conn.halted
++      assert Guardian.Plug.current_token(conn) == nil
++      assert Guardian.Plug.current_claims(conn) == nil
++    end
++  end
++
++  describe "VerifySession" do
++    setup do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource, %{}, secret: "k-a")
++      {:ok, %{token: token}}
++    end
++
++    test "accepts a per-request secret function", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> init_test_session(%{guardian_default_token: ctx.token})
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifySession.call(secret: &Secrets.for_conn/1)
++
++      refute conn.halted
++      assert Guardian.Plug.current_token(conn) == ctx.token
++      assert %{"sub" => "User:bobby"} = Guardian.Plug.current_claims(conn)
++    end
++
++    test "an explicit nil secret fails closed" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource)
++
++      conn =
++        :get
++        |> conn("/")
++        |> init_test_session(%{guardian_default_token: token})
++        |> put_pipeline()
++        |> Guardian.Plug.VerifySession.call(secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:invalid_token, :secret_not_found})
++      assert Guardian.Plug.current_token(conn) == nil
++      assert Guardian.Plug.current_claims(conn) == nil
++    end
++
++    test "calls the secret function exactly once per plug call", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> init_test_session(%{guardian_default_token: ctx.token})
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifySession.call(secret: &Secrets.counting_secret/1)
++
++      assert_received :secret_called
++      refute_received :secret_called
++      assert Guardian.Plug.current_token(conn) == ctx.token
++    end
++
++    test "exceptions raised inside the secret function propagate", ctx do
++      assert_raise RuntimeError, "secret boom", fn ->
++        :get
++        |> conn("/")
++        |> init_test_session(%{guardian_default_token: ctx.token})
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifySession.call(secret: &Secrets.raise_secret/1)
++      end
++    end
++  end
++
++  describe "VerifyCookie" do
++    setup do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource, %{}, token_type: "refresh", secret: "k-a")
++      {:ok, %{token: token}}
++    end
++
++    test "verifies the refresh cookie and signs the access token with the per-request secret", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyCookie.call(secret: &Secrets.for_conn/1)
++
++      refute conn.halted
++
++      assert new_token = Guardian.Plug.current_token(conn)
++      assert new_token != ctx.token
++      assert {:ok, %{"typ" => "access"}} = Impl.decode_and_verify(new_token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(new_token)
++    end
++
++    test "an explicit nil secret fails closed", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyCookie.call(secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:invalid_token, :secret_not_found})
++      assert Guardian.Plug.current_token(conn) == nil
++      assert Guardian.Plug.current_claims(conn) == nil
++    end
++
++    test "raises ArgumentError for a secret function of another arity", ctx do
++      assert_raise ArgumentError, fn ->
++        :get
++        |> conn("/")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyCookie.call(secret: &Secrets.arity_zero/0)
++      end
++    end
++
++    test "exceptions raised inside the secret function propagate", ctx do
++      assert_raise RuntimeError, "secret boom", fn ->
++        :get
++        |> conn("/")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> assign(:tenant_secret, "k-a")
++        |> put_pipeline()
++        |> Guardian.Plug.VerifyCookie.call(secret: &Secrets.raise_secret/1)
++      end
++    end
++  end
++
++  describe "SlidingCookie" do
++    setup do
++      {:ok, token, _claims} =
++        Impl.encode_and_sign(
++          @resource,
++          %{"iat" => Guardian.timestamp() - 110, "exp" => Guardian.timestamp() + 10},
++          token_type: "refresh",
++          secret: "k-a"
++        )
++
++      {:ok, %{token: token}}
++    end
++
++    test "verifies and re-signs the cookie with the per-request secret", ctx do
++      conn =
++        :get
++        |> conn("/")
++        |> assign(:tenant_secret, "k-a")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> fetch_cookies()
++        |> put_pipeline()
++        |> Guardian.Plug.SlidingCookie.call(secret: &Secrets.for_conn/1, sliding_cookie: {30, :seconds})
++
++      refute conn.halted
++
++      assert %{value: new_token} = Map.fetch!(conn.resp_cookies, "guardian_default_token")
++      assert {:ok, _} = Impl.decode_and_verify(new_token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(new_token)
++    end
++
++    test "leaves the request unchanged when the secret is nil" do
++      {:ok, token, _claims} =
++        Impl.encode_and_sign(
++          @resource,
++          %{"iat" => Guardian.timestamp() - 110, "exp" => Guardian.timestamp() + 10},
++          token_type: "refresh"
++        )
++
++      conn =
++        :get
++        |> conn("/")
++        |> put_req_cookie("guardian_default_token", token)
++        |> fetch_cookies()
++        |> put_pipeline()
++        |> Guardian.Plug.SlidingCookie.call(secret: nil, sliding_cookie: {30, :seconds})
++
++      refute conn.halted
++      assert conn.resp_cookies == %{}
++      assert conn.resp_body == nil
++    end
++
++    test "raises ArgumentError for a secret function of another arity", ctx do
++      assert_raise ArgumentError, fn ->
++        :get
++        |> conn("/")
++        |> assign(:tenant_secret, "k-a")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> fetch_cookies()
++        |> put_pipeline()
++        |> Guardian.Plug.SlidingCookie.call(secret: &Secrets.arity_zero/0, sliding_cookie: {30, :seconds})
++      end
++    end
++
++    test "exceptions raised inside the secret function propagate", ctx do
++      assert_raise RuntimeError, "secret boom", fn ->
++        :get
++        |> conn("/")
++        |> assign(:tenant_secret, "k-a")
++        |> put_req_cookie("guardian_default_token", ctx.token)
++        |> fetch_cookies()
++        |> put_pipeline()
++        |> Guardian.Plug.SlidingCookie.call(secret: &Secrets.raise_secret/1, sliding_cookie: {30, :seconds})
++      end
++    end
++
++    test "never calls the secret function when no cookie token is found" do
++      conn =
++        :get
++        |> conn("/")
++        |> fetch_cookies()
++        |> put_pipeline()
++        |> Guardian.Plug.SlidingCookie.call(secret: &Secrets.counting_secret/1, sliding_cookie: {30, :seconds})
++
++      refute conn.halted
++      assert conn.resp_cookies == %{}
++      refute_received :secret_called
++    end
++  end
++
++  describe "sign_in" do
++    test "uses the per-request secret to sign the token" do
++      conn =
++        :post
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.sign_in(Impl, @resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert token = Guardian.Plug.current_token(conn)
++      assert {:ok, _} = Impl.decode_and_verify(token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token)
++      assert Guardian.Plug.current_resource(conn) == @resource
++    end
++
++    test "issues nothing and reports unauthenticated error when the secret is missing" do
++      conn =
++        :post
++        |> conn("/")
++        |> put_pipeline()
++        |> Guardian.Plug.sign_in(Impl, @resource, %{}, secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:unauthenticated, {:error, :secret_not_found}})
++      assert Guardian.Plug.current_token(conn) == nil
++      assert Guardian.Plug.current_claims(conn) == nil
++      assert Guardian.Plug.current_resource(conn) == nil
++    end
++
++    test "an explicit nil secret falls back never, even when a secret_key is configured" do
++      conn =
++        :post
++        |> conn("/")
++        |> put_pipeline()
++        |> Guardian.Plug.sign_in(Impl, @resource, %{}, secret: {Impl, :no_secret, []})
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:unauthenticated, {:error, :secret_not_found}})
++    end
++
++    test "raises ArgumentError for a secret function of another arity" do
++      assert_raise ArgumentError, fn ->
++        :post
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.sign_in(Impl, @resource, %{}, secret: &Secrets.arity_zero/0)
++      end
++    end
++
++    test "raises UnauthenticatedError when there is no error handler" do
++      assert_raise Guardian.Plug.UnauthenticatedError, "{:error, :secret_not_found}", fn ->
++        conn(:post, "/")
++        |> Guardian.Plug.sign_in(Impl, @resource, %{}, secret: nil)
++      end
++    end
++  end
++
++  describe "implementation module's Plug wrappers" do
++    test "sign_in uses the per-request secret" do
++      conn =
++        :post
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Impl.Plug.sign_in(@resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert token = Guardian.Plug.current_token(conn)
++      assert {:ok, _} = Impl.decode_and_verify(token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token)
++    end
++
++    test "remember_me uses the per-request secret" do
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Impl.Plug.remember_me(@resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert %{value: token} = Map.fetch!(conn.resp_cookies, "guardian_default_token")
++      assert {:ok, _} = Impl.decode_and_verify(token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token)
++    end
++
++    test "remember_me_from_token uses the per-request secret" do
++      {:ok, old_token, _claims} =
++        Impl.encode_and_sign(@resource, %{}, token_type: "refresh", secret: "k-a")
++
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Impl.Plug.remember_me_from_token(old_token, %{}, secret: &Secrets.for_conn/1)
++
++      assert %{value: token} = Map.fetch!(conn.resp_cookies, "guardian_default_token")
++      assert {:ok, _} = Impl.decode_and_verify(token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token)
++    end
++  end
++
++  describe "remember_me" do
++    test "uses the per-request secret to sign the token" do
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.remember_me(Impl, @resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert %{value: token} = Map.fetch!(conn.resp_cookies, "guardian_default_token")
++      assert {:ok, _} = Impl.decode_and_verify(token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token)
++    end
++
++    test "issues nothing and reports unauthenticated error when the secret is missing" do
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> Guardian.Plug.remember_me(Impl, @resource, %{}, secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:unauthenticated, {:error, :secret_not_found}})
++      assert conn.resp_cookies == %{}
++    end
++
++    test "raises ArgumentError for a secret function of another arity" do
++      assert_raise ArgumentError, fn ->
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.remember_me(Impl, @resource, %{}, secret: &Secrets.arity_two/2)
++      end
++    end
++  end
++
++  describe "remember_me_from_token" do
++    test "uses the per-request secret to verify the token and sign the cookie" do
++      {:ok, old_token, _claims} =
++        Impl.encode_and_sign(@resource, %{}, token_type: "refresh", secret: "k-a")
++
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.remember_me_from_token(Impl, old_token, %{}, secret: &Secrets.for_conn/1)
++
++      assert %{value: new_token} = Map.fetch!(conn.resp_cookies, "guardian_default_token")
++      assert {:ok, %{"typ" => "refresh"}} = Impl.decode_and_verify(new_token, %{}, secret: "k-a")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(new_token)
++    end
++
++    test "issues nothing and reports unauthenticated error when the secret is missing" do
++      {:ok, old_token, _claims} = Impl.encode_and_sign(@resource, %{}, token_type: "refresh")
++
++      conn =
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> Guardian.Plug.remember_me_from_token(Impl, old_token, %{}, secret: nil)
++
++      assert conn.halted
++      assert conn.resp_body == inspect({:unauthenticated, {:error, :secret_not_found}})
++      assert conn.resp_cookies == %{}
++    end
++
++    test "raises ArgumentError for a secret function of another arity" do
++      {:ok, old_token, _claims} =
++        Impl.encode_and_sign(@resource, %{}, token_type: "refresh", secret: "k-a")
++
++      assert_raise ArgumentError, fn ->
++        :get
++        |> conn("/")
++        |> put_pipeline()
++        |> assign(:tenant_secret, "k-a")
++        |> Guardian.Plug.remember_me_from_token(Impl, old_token, %{}, secret: &Secrets.arity_two/2)
++      end
++    end
++  end
++
++  describe "Guardian API" do
++    test "encode_and_sign, decode_and_verify, resource_from_token, exchange, refresh and revoke fail closed" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource)
++
++      assert {:error, :secret_not_found} = Impl.encode_and_sign(@resource, %{}, secret: nil)
++      assert {:error, :secret_not_found} = Impl.decode_and_verify(token, %{}, secret: nil)
++      assert {:error, :secret_not_found} = Impl.resource_from_token(token, %{}, secret: nil)
++      assert {:error, :secret_not_found} = Impl.exchange(token, "access", "refresh", secret: nil)
++      assert {:error, :secret_not_found} = Impl.refresh(token, secret: nil)
++      assert {:error, :secret_not_found} = Impl.revoke(token, secret: nil)
++    end
++
++    test "an {m, f, a} secret resolving to nil fails closed" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource)
++
++      assert {:error, :secret_not_found} = Impl.decode_and_verify(token, %{}, secret: {Impl, :no_secret, []})
++      assert {:error, :secret_not_found} = Impl.revoke(token, secret: {Impl, :no_secret, []})
++      assert {:error, :secret_not_found} = Impl.encode_and_sign(@resource, %{}, secret: {Impl, :no_secret, []})
++    end
++
++    test "decode_token returns secret_not_found, not invalid_token" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource)
++
++      assert {:error, :secret_not_found} = Guardian.Token.Jwt.decode_token(Impl, token, secret: nil)
++      assert {:error, :secret_not_found} = Guardian.Token.Jwt.decode_token(Impl, token, secret: {Impl, :no_secret, []})
++    end
++
++    test "a bad signature is still invalid_token" do
++      {:ok, token, _claims} = Impl.encode_and_sign(@resource, %{}, secret: "k-a")
++
++      assert {:error, :invalid_token} = Guardian.Token.Jwt.decode_token(Impl, token, secret: "k-b")
++      assert {:error, :invalid_token} = Impl.decode_and_verify(token, %{}, secret: "k-b")
++    end
++  end
++
++  describe "custom secret_fetcher" do
++    test "receives the explicit nil" do
++      conn = conn(:get, "/") |> put_pipeline()
++
++      conn = Guardian.Plug.sign_in(conn, InspectableImpl, @resource, %{}, secret: nil)
++
++      assert_received {:fetch_signing_secret, nil}
++      _ = conn
++    end
++
++    test "receives the nil returned by a one-argument function" do
++      conn = conn(:get, "/") |> put_pipeline()
++
++      conn =
++        Guardian.Plug.sign_in(conn, InspectableImpl, @resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert_received {:fetch_signing_secret, nil}
++      _ = conn
++    end
++
++    test "receives the unresolved {m, f, a} tuple" do
++      conn = conn(:get, "/") |> put_pipeline()
++
++      conn =
++        Guardian.Plug.remember_me(
++          conn,
++          InspectableImpl,
++          @resource,
++          %{},
++          secret: {Impl, :config, [:secret_key]}
++        )
++
++      assert_received {:fetch_signing_secret, {Impl, :config, [:secret_key]}}
++      _ = conn
++    end
++
++    test "receives the resolved one-argument function result" do
++      conn = conn(:get, "/") |> assign(:tenant_secret, "k-a") |> put_pipeline()
++
++      conn =
++        Guardian.Plug.sign_in(conn, InspectableImpl, @resource, %{}, secret: &Secrets.for_conn/1)
++
++      assert_received {:fetch_signing_secret, "k-a"}
++      _ = conn
++    end
++  end
++end
