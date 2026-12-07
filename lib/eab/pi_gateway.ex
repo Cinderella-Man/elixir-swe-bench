@@ -148,7 +148,7 @@ defmodule Eab.PiGateway do
 
     payload =
       if state.endpoint["backend"] == "strata",
-        do: Map.delete(payload, "tool_choice"),
+        do: payload |> Map.delete("tool_choice") |> keep_strata_thinking(state.settings),
         else: Map.put(payload, "stream_options", %{"include_usage" => true})
 
     step = state.calls |> Integer.to_string() |> String.pad_leading(4, "0")
@@ -238,6 +238,19 @@ defmodule Eab.PiGateway do
           error_reply(frame, state, Store.redact(Exception.message(error), state.key))
       end
     end
+  end
+
+  # Past 85% of its context Strata renders a request that does not ask for thinking again with
+  # thinking off (its issue #6460, for Claude Code's summaries): Inkling thought in 94 of 194
+  # calls below that and in none of 50 above it (2026-12-07). An empty thinking object asks for
+  # thinking and changes nothing else: the server's own level, budget and shared settings still
+  # apply, as with no thinking field. Only a run whose thinking is declared on, or at a level,
+  # sends it; one that is off, unknown or the server's default keeps the request as it was.
+  @thinking_unasked ~w(off none no_think disabled false 0 unknown unsupported default)
+  defp keep_strata_thinking(payload, settings) do
+    if settings["reasoning_effort"] in [nil | @thinking_unasked],
+      do: payload,
+      else: Map.put(payload, "thinking", %{})
   end
 
   # A reply may use the room the prompt leaves in the context window (ADRs 0015 and 0016);

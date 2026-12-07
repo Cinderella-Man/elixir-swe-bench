@@ -789,6 +789,47 @@ defmodule Eab.PiTest do
              "The server read 42 prompt tokens where 40 were counted"
   end
 
+  test "a Strata run whose thinking is on asks for it, so Strata keeps it near a full context", %{
+    prefix: prefix
+  } do
+    parent = self()
+    model = endpoint("strata")
+
+    frame = %{
+      "type" => "request",
+      "id" => "1",
+      "method" => "POST",
+      "path" => "/v1/messages",
+      "body" => %{
+        "messages" => [%{"role" => "user", "content" => "ticket"}],
+        "tools" => [],
+        "thinking" => %{"type" => "enabled", "budget_tokens" => 1024}
+      }
+    }
+
+    Application.put_env(:eab, :http_request, fn opts ->
+      route = if String.ends_with?(opts[:url], "/count_tokens"), do: :count, else: :generation
+      send(parent, {route, opts[:json]})
+
+      if route == :count,
+        do: {:ok, %{status: 200, body: count_reply("strata", 42)}},
+        else: {:ok, %{status: 200, body: response("strata", true)}}
+    end)
+
+    for {declared, sent} <- [{"on", %{}}, {"xhigh", %{}}, {"off", nil}, {nil, nil}] do
+      settings = Model.settings(model, %{"reasoning_effort" => declared})
+      state = Pi.state(model, "", settings, "#{prefix}/thinking-#{declared}", fn _ -> :ok end)
+      {reply, _} = PiGateway.request(frame, state)
+      assert reply["status"] == 200
+
+      # The count reads the same request, so it renders the same prompt.
+      assert_receive {:count, counted}
+      assert_receive {:generation, generated}
+      assert counted["thinking"] == sent and generated["thinking"] == sent
+      refute Map.has_key?(generated, "output_config")
+    end
+  end
+
   test "a server that refuses a prompt for a full context ends the attempt as a full context", %{
     prefix: prefix
   } do
