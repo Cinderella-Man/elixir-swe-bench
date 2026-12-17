@@ -559,6 +559,9 @@
   const chosen = new Set();
   let tableOpen = false, sortBy = "cases", sortDown = true;
   const faded = r => chosen.size > 0 && !chosen.has(family(r));
+  // The names picked in the context chart's legend: while any are picked, the plot draws only their lines.
+  const picked = new Set();
+  const drawn = r => picked.size === 0 || picked.has(r.series_id);
   // The series no cheaper series beats: each passes more cases than everything that used less memory.
   function frontier(measured) {
     const best = [];
@@ -808,18 +811,28 @@
       svg("circle", {cx: 15, cy: 6, r: 3.5, fill: style.color}));
     return key;
   };
-  // Lights one series up and dims the rest, wherever the pointer met it: its line, its dots or its name.
+  // Lights one series up and dims the rest, wherever the pointer met it: its line, its dots or its name. A series
+  // left out of the picked names has no line to light.
   function focusSeries(id) {
     const figure = document.querySelector(".scatter.curves");
     if (!figure) return;
+    if (picked.size && !picked.has(id)) id = null;
     figure.classList.toggle("has-focus", Boolean(id));
     for (const mark of figure.querySelectorAll("[data-series]")) mark.classList.toggle("focus", mark.dataset.series === id);
   }
+  // Pointing at an element lights its series, and so does reaching it from the keyboard. The focus a click leaves
+  // behind does not, or the line would stay lit after the pointer has gone.
+  const lightsSeries = (element, id) => {
+    element.addEventListener("pointerenter", () => focusSeries(id));
+    element.addEventListener("focus", () => { if (element.matches(":focus-visible")) focusSeries(id); });
+    for (const hide of ["pointerleave", "blur"]) element.addEventListener(hide, () => focusSeries(null));
+  };
   // A line's name in the legend: its key, the model, what tells this series from the model's others, and what it
-  // solves inside the largest size.
+  // solves inside the largest size. Clicking it picks the line, so only picked lines are drawn, and opens its
+  // details; clicking it again drops it. Dropping the last one draws every line again.
   function legendEntry(r) {
     const style = lineStyles.get(r.series_id), end = r.by_context?.[largestSize], entry = node("li");
-    const button = node("button", "legend-series" + (selected === r.series_id ? " selected" : ""));
+    const button = node("button", "legend-series" + (picked.has(r.series_id) ? " on" : "") + (selected === r.series_id ? " selected" : ""));
     button.id = `legend-${r.series_id}`;
     button.dataset.series = r.series_id;
     const alone = families.get(family(r)).members.length === 1 && hosted(r);
@@ -830,16 +843,20 @@
     button.append(node("span", "series-value", end ? countText(end.score_percent * r.total / 100) : "no context recorded"));
     button.title = end ? `${countText(end.score_percent * r.total / 100)} of ${r.total} cases solved inside ${tokensText(largestSize)} tokens of context` : "No line: its runs did not record context";
     button.setAttribute("aria-label", `${chartName(r)}, ${harness(r)}, ` + (end ? `${countText(end.score_percent * r.total / 100)} of ${r.total} cases inside ` +
-      `${tokensText(largestSize)} tokens of context` : "no context recorded") + `, ${runsText(r)}. Show details`);
-    button.setAttribute("aria-expanded", String(selected === r.series_id));
+      `${tokensText(largestSize)} tokens of context` : "no context recorded") + `, ${runsText(r)}. Show on the chart with its details`);
+    button.setAttribute("aria-pressed", String(picked.has(r.series_id)));
     if (selected === r.series_id) button.setAttribute("aria-controls", "run-detail");
     button.addEventListener("click", () => {
-      selected = selected === r.series_id ? null : r.series_id;
+      if (picked.delete(r.series_id)) {
+        if (selected === r.series_id) selected = null;
+      } else {
+        picked.add(r.series_id);
+        selected = r.series_id;
+      }
       render();
       document.getElementById(button.id)?.focus();
     });
-    for (const show of ["pointerenter", "focus"]) button.addEventListener(show, () => focusSeries(r.series_id));
-    for (const hide of ["pointerleave", "blur"]) button.addEventListener(hide, () => focusSeries(null));
+    lightsSeries(button, r.series_id);
     entry.append(button);
     return entry;
   }
@@ -851,9 +868,17 @@
     const figure = node("div", "scatter curves");
     const endOf = r => r.by_context[largestSize].score_percent;
     const lined = shown.filter(r => r.by_context).sort((a, b) => endOf(b) - endOf(a) || chartName(a).localeCompare(chartName(b)));
-    const names = node("ol", "series-legend");
-    names.setAttribute("aria-label", `Run series, by cases solved inside ${tokensText(largestSize)} tokens of context`);
+    const visible = lined.filter(drawn);
+    const names = node("ol", "series-legend" + (picked.size ? " picking" : ""));
+    names.setAttribute("aria-label", `Run series, by cases solved inside ${tokensText(largestSize)} tokens of context. Pick names to show only their lines`);
     for (const r of [...lined, ...shown.filter(r => !r.by_context)]) names.append(legendEntry(r));
+    if (picked.size) {
+      const all = node("button", "legend-series show-all", "Show all");
+      all.addEventListener("click", () => { picked.clear(); render(); });
+      const entry = node("li");
+      entry.append(all);
+      names.append(entry);
+    }
     const list = node("div", "scatter-legend");
     const item = (mark, text) => { const entry = node("span", "legend-item"); entry.append(node("span", `legend-mark ${mark}`), text); list.append(entry); };
     if (shown.some(r => r.harness.name === "pi")) item("circle", "Pi");
@@ -875,7 +900,7 @@
     }
     const layer = svg("svg", {class: "plot-lines", viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true"});
     const heights = new Map(lined.map(r => [r.series_id, readings.map(tokens => solvedInside(r, tokens) / r.total * 100)]));
-    for (const r of lined) {
+    for (const r of visible) {
       const style = lineStyles.get(r.series_id), state = (faded(r) ? " faded" : "") + (selected === r.series_id ? " selected" : "");
       const path = svg("path", {class: "context-line" + state, stroke: style.color, "stroke-dasharray": style.dash,
         d: heights.get(r.series_id).map((height, i) => `${i ? "L" : "M"}${across(readings[i])},${100 - height}`).join(" ")});
@@ -885,7 +910,7 @@
     const hair = node("div", "crosshair");
     hair.hidden = true;
     area.append(layer, hair);
-    for (const r of lined) {
+    for (const r of visible) {
       const style = lineStyles.get(r.series_id);
       // The last reading is the series' end: its dot there opens its details and shows the harness and whether it is provisional.
       heights.get(r.series_id).slice(0, -1).forEach((height, i) => {
@@ -902,20 +927,19 @@
       last.querySelector(".point-label").remove();
       last.dataset.series = r.series_id;
       last.style.setProperty("--dot", style.color);
-      for (const show of ["pointerenter", "focus"]) last.addEventListener(show, () => focusSeries(r.series_id));
-      for (const hide of ["pointerleave", "blur"]) last.addEventListener(hide, () => focusSeries(null));
+      lightsSeries(last, r.series_id);
       area.append(last);
     }
     const tipBox = node("div", "chart-tip");
     tipBox.hidden = true;
     tipBox.setAttribute("role", "tooltip");
-    // One readout for the whole plot: every series at the reading nearest the pointer, most cases first. The line
-    // nearest the pointer is lit, so a line can be asked its name.
+    // One readout for the whole plot: every drawn series at the reading nearest the pointer, most cases first. The
+    // line nearest the pointer is lit, so a line can be asked its name.
     const readout = event => {
       if (event.target.closest(".scatter-point")) return;
       const box = area.getBoundingClientRect();
       const at = Math.min(Math.max(Math.round((event.clientX - box.left) / box.width * (readings.length - 1)), 0), readings.length - 1);
-      const rows = lined.filter(r => !faded(r)).map(r => ({r, height: heights.get(r.series_id)[at]}))
+      const rows = visible.filter(r => !faded(r)).map(r => ({r, height: heights.get(r.series_id)[at]}))
         .sort((a, b) => b.height - a.height || endOf(b.r) - endOf(a.r));
       if (!rows.length) return;
       const y = row => box.bottom - row.height / 100 * box.height;
@@ -998,13 +1022,14 @@
         "that much context (the mean of its runs), read every 16,384 tokens. The number after a name is what it solves inside " +
         `${tokensText(largestSize)}. Point at the chart to read every model at one context size. Models reached through an API were not held ` +
         "to a context window: what each solved with no limit is in the table view. Hollow dots are provisional. Compare models within one " +
-        "harness. Click a name for details.";
+        "harness. Click a name to show only its line and open its details, click more names to add their lines, and click a name again " +
+        "to take it off. With no name picked, every line shows.";
     }
     placeLabels();
     const active = shown.find(r => r.series_id === selected);
     if (active) $("chart").append(details(active)); else selected = null;
     $("result-status").textContent = `${records.length} run series in ${families.size} families` +
-      (chosen.size ? ` · showing ${[...chosen].join(", ")}` : "");
+      (chosen.size ? ` · showing ${[...chosen].join(", ")}` : "") + (sized.length && picked.size ? ` · showing ${picked.size} picked` : "");
   }
   window.addEventListener("resize", placeLabels);
   render();
