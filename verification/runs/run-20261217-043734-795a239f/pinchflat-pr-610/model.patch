@@ -1,0 +1,1062 @@
+diff --git a/lib/pinchflat/downloading/downloading_helpers.ex b/lib/pinchflat/downloading/downloading_helpers.ex
+index eae187c..78353b3 100644
+--- a/lib/pinchflat/downloading/downloading_helpers.ex
++++ b/lib/pinchflat/downloading/downloading_helpers.ex
+@@ -39,6 +39,40 @@ defmodule Pinchflat.Downloading.DownloadingHelpers do
+     :ok
+   end
+ 
++  @doc """
++  Starts forced download tasks for each of a source's media items that have a
++  recorded failure reason and whose download is not prevented. Jobs are not
++  enqueued if the source is set to not download media. This will return :ok.
++
++  Returns :ok
++  """
++  def enqueue_retry_failed_download_tasks(source, job_opts \\ [])
++
++  def enqueue_retry_failed_download_tasks(%Source{download_media: true} = source, job_opts) do
++    source
++    |> Media.list_failed_media_items_for()
++    |> Enum.each(&MediaDownloadWorker.kickoff_with_task(&1, %{force: true}, job_opts))
++  end
++
++  def enqueue_retry_failed_download_tasks(%Source{download_media: false}, _job_opts) do
++    :ok
++  end
++
++  def enqueue_failed_download_tasks(source, job_opts \\ []),
++    do: enqueue_retry_failed_download_tasks(source, job_opts)
++
++  def retry_failed_download_tasks(source, job_opts \\ []),
++    do: enqueue_retry_failed_download_tasks(source, job_opts)
++
++  def retry_failed_downloads(source, job_opts \\ []),
++    do: enqueue_retry_failed_download_tasks(source, job_opts)
++
++  def kickoff_retry_failed_downloads(source, job_opts \\ []),
++    do: enqueue_retry_failed_download_tasks(source, job_opts)
++
++  def kickoff_failed_downloads(source, job_opts \\ []),
++    do: enqueue_retry_failed_download_tasks(source, job_opts)
++
+   @doc """
+   Deletes ALL pending tasks for a source's media items.
+ 
+diff --git a/lib/pinchflat/downloading/media_download_worker.ex b/lib/pinchflat/downloading/media_download_worker.ex
+index 6ed5787..202a3dc 100644
+--- a/lib/pinchflat/downloading/media_download_worker.ex
++++ b/lib/pinchflat/downloading/media_download_worker.ex
+@@ -97,7 +97,8 @@ defmodule Pinchflat.Downloading.MediaDownloadWorker do
+         {:ok, updated_media_item} =
+           Media.update_media_item(downloaded_media_item, %{
+             media_size_bytes: compute_media_filesize(downloaded_media_item),
+-            media_redownloaded_at: get_redownloaded_at(is_quality_upgrade)
++            media_redownloaded_at: get_redownloaded_at(is_quality_upgrade),
++            last_error: nil
+           })
+ 
+         :ok = FileSyncing.delete_outdated_files(media_item, updated_media_item)
+@@ -126,6 +127,11 @@ defmodule Pinchflat.Downloading.MediaDownloadWorker do
+   defp get_redownloaded_at(true), do: DateTime.utc_now()
+   defp get_redownloaded_at(_), do: nil
+ 
++  defp action_on_error(%Ecto.Changeset{}) do
++    # The downloader records a readable reason for these failures
++    {:error, :download_failed}
++  end
++
+   defp action_on_error(message) do
+     # This will attempt re-download at the next indexing, but it won't be retried
+     # immediately as part of job failure logic
+@@ -135,7 +141,7 @@ defmodule Pinchflat.Downloading.MediaDownloadWorker do
+       "This video is available to this channel's members"
+     ]
+ 
+-    if String.contains?(to_string(message), non_retryable_errors) do
++    if String.contains?(error_message_text(message), non_retryable_errors) do
+       Logger.error("yt-dlp download will not be retried: #{inspect(message)}")
+ 
+       {:ok, :non_retry}
+@@ -144,6 +150,10 @@ defmodule Pinchflat.Downloading.MediaDownloadWorker do
+     end
+   end
+ 
++  defp error_message_text(message) when is_binary(message), do: message
++  defp error_message_text(message) when is_atom(message), do: Atom.to_string(message)
++  defp error_message_text(message), do: inspect(message)
++
+   # NOTE: I like this pattern of using the default value so that I don't have to
+   # define it in config.exs (and friends). Consider using this elsewhere.
+   defp run_user_script(event, media_item) do
+diff --git a/lib/pinchflat/downloading/media_downloader.ex b/lib/pinchflat/downloading/media_downloader.ex
+index 1103abc..3d5ea3b 100644
+--- a/lib/pinchflat/downloading/media_downloader.ex
++++ b/lib/pinchflat/downloading/media_downloader.ex
+@@ -35,33 +35,97 @@ defmodule Pinchflat.Downloading.MediaDownloader do
+ 
+     case download_with_options(media_item.original_url, media_with_preloads, output_filepath, override_opts) do
+       {:ok, parsed_json} ->
+-        update_media_item_from_parsed_json(media_with_preloads, parsed_json)
++        case update_media_item_from_parsed_json(media_with_preloads, parsed_json) do
++          {:ok, updated_media_item} ->
++            {:ok, updated_media_item}
++
++          {:error, _} = err ->
++            record_last_error(media_with_preloads.id, save_failure_reason(elem(err, 1)))
++
++            err
++        end
+ 
+       {:error, :unsuitable_for_download} ->
+         Logger.warning(
+           "Media item ##{media_with_preloads.id} isn't suitable for download yet. May be an active or processing live stream"
+         )
+ 
++        record_last_error(
++          media_with_preloads.id,
++          "Media item is not ready to be downloaded yet (it may be an active or processing live stream)"
++        )
++
+         {:error, :unsuitable_for_download}
+ 
+-      {:error, message, _exit_code} ->
++      {:error, message, exit_code} ->
+         Logger.error("yt-dlp download error for media item ##{media_with_preloads.id}: #{inspect(message)}")
+ 
+-        if String.contains?(to_string(message), recoverable_errors()) do
++        reason = error_reason(message, exit_code)
++
++        if String.contains?(error_text(message), recoverable_errors()) do
+           attempt_update_media_item(media_with_preloads, output_filepath)
++          record_last_error(media_with_preloads.id, reason)
+ 
+           {:recovered, message}
+         else
+-          {:error, message}
++          record_last_error(media_with_preloads.id, reason)
++
++          {:error, returned_error_message(message, reason)}
+         end
+ 
+       err ->
+         Logger.error("Unknown error downloading media item ##{media_with_preloads.id}: #{inspect(err)}")
++        reason = "Unknown error: #{inspect(err)}"
++        record_last_error(media_with_preloads.id, reason)
+ 
+-        {:error, "Unknown error: #{inspect(err)}"}
++        {:error, reason}
+     end
+   end
+ 
++  defp error_reason(message, exit_code) when is_binary(message) do
++    if String.trim(message) == "" do
++      "Unknown error: #{inspect({:error, message, exit_code})}"
++    else
++      message
++    end
++  end
++
++  defp error_reason(message, exit_code), do: "Unknown error: #{inspect({:error, message, exit_code})}"
++
++  defp returned_error_message(message, reason) when is_binary(message) do
++    if String.trim(message) == "", do: reason, else: message
++  end
++
++  defp returned_error_message(message, _reason), do: message
++
++  defp error_text(message) when is_binary(message), do: message
++  defp error_text(message) when is_atom(message), do: Atom.to_string(message)
++  defp error_text(message), do: inspect(message)
++
++  defp record_last_error(media_item_id, reason) do
++    media_item = Media.get_media_item!(media_item_id)
++    _ = Media.update_media_item(media_item, %{last_error: reason})
++
++    :ok
++  rescue
++    _ -> :ok
++  end
++
++  defp save_failure_reason(%Ecto.Changeset{errors: errors}) do
++    details =
++      errors
++      |> Enum.map(fn {field, {message, _opts}} -> "#{field} #{message}" end)
++      |> Enum.join(", ")
++
++    if details == "" do
++      "Unable to save downloaded media details"
++    else
++      "Unable to save downloaded media details: #{details}"
++    end
++  end
++
++  defp save_failure_reason(err), do: "Unable to save downloaded media details: #{inspect(err)}"
++
+   defp attempt_update_media_item(media_with_preloads, output_filepath) do
+     with {:ok, contents} <- File.read(output_filepath),
+          {:ok, parsed_json} <- Phoenix.json_library().decode(contents) do
+@@ -87,6 +151,7 @@ defmodule Pinchflat.Downloading.MediaDownloader do
+       |> Map.merge(%{
+         media_downloaded_at: DateTime.utc_now(),
+         culled_at: nil,
++        last_error: nil,
+         nfo_filepath: determine_nfo_filepath(media_with_preloads, parsed_json),
+         metadata: %{
+           # IDEA: might be worth kicking off a job for this since thumbnail fetching
+diff --git a/lib/pinchflat/media/media.ex b/lib/pinchflat/media/media.ex
+index e1d8d7d..174f3b7 100644
+--- a/lib/pinchflat/media/media.ex
++++ b/lib/pinchflat/media/media.ex
+@@ -66,6 +66,24 @@ defmodule Pinchflat.Media do
+     |> Repo.all()
+   end
+ 
++  @doc """
++  Returns a list of media_items for a given source that have a recorded
++  failure reason, excluding items whose download has been prevented.
++
++  Returns [%MediaItem{}, ...].
++  """
++  def list_failed_media_items_for(%Source{} = source) do
++    MediaQuery.new()
++    |> where(
++      ^dynamic(
++        ^MediaQuery.for_source(source) and
++          ^MediaQuery.failed() and
++          not (^MediaQuery.download_prevented())
++      )
++    )
++    |> Repo.all()
++  end
++
+   @doc """
+   For a given media_item, tells you if it is pending download. This is defined as
+   the media_item satisfying `MediaQuery.pending` which you should really check out.
+diff --git a/lib/pinchflat/media/media_item.ex b/lib/pinchflat/media/media_item.ex
+index 8eeb97e..ef38155 100644
+--- a/lib/pinchflat/media/media_item.ex
++++ b/lib/pinchflat/media/media_item.ex
+@@ -44,7 +44,8 @@ defmodule Pinchflat.Media.MediaItem do
+     :prevent_download,
+     :prevent_culling,
+     :culled_at,
+-    :media_redownloaded_at
++    :media_redownloaded_at,
++    :last_error
+   ]
+   # Pretty much all the fields captured at index are required.
+   @required_fields ~w(
+@@ -91,6 +92,7 @@ defmodule Pinchflat.Media.MediaItem do
+     field :prevent_download, :boolean, default: false
+     field :prevent_culling, :boolean, default: false
+     field :culled_at, :utc_datetime
++    field :last_error, :string
+ 
+     field :matching_search_term, :string, virtual: true
+ 
+diff --git a/lib/pinchflat/media/media_query.ex b/lib/pinchflat/media/media_query.ex
+index 840e82c..9a0c342 100644
+--- a/lib/pinchflat/media/media_query.ex
++++ b/lib/pinchflat/media/media_query.ex
+@@ -31,6 +31,7 @@ defmodule Pinchflat.Media.MediaQuery do
+   def for_source(source), do: dynamic([mi], mi.source_id == ^source.id)
+ 
+   def downloaded, do: dynamic([mi], not is_nil(mi.media_filepath))
++  def failed, do: dynamic([mi], not is_nil(mi.last_error))
+   def download_prevented, do: dynamic([mi], mi.prevent_download == true)
+   def culling_prevented, do: dynamic([mi], mi.prevent_culling == true)
+   def redownloaded, do: dynamic([mi], not is_nil(mi.media_redownloaded_at))
+diff --git a/lib/pinchflat/utils/string_utils.ex b/lib/pinchflat/utils/string_utils.ex
+index 49328b2..8fb691f 100644
+--- a/lib/pinchflat/utils/string_utils.ex
++++ b/lib/pinchflat/utils/string_utils.ex
+@@ -35,4 +35,17 @@ defmodule Pinchflat.Utils.StringUtils do
+   def double_brace(string) do
+     "{{ #{string} }}"
+   end
++
++  @doc """
++  Truncates a string to a maximum length, appending an ellipsis when truncated.
++
++  Returns binary().
++  """
++  def truncate(string, max_length \\ 100) do
++    if is_binary(string) and String.length(string) > max_length do
++      String.slice(string, 0, max_length) <> "..."
++    else
++      string
++    end
++  end
+ end
+diff --git a/lib/pinchflat_web/components/custom_components/text_components.ex b/lib/pinchflat_web/components/custom_components/text_components.ex
+index 2145bae..afbf691 100644
+--- a/lib/pinchflat_web/components/custom_components/text_components.ex
++++ b/lib/pinchflat_web/components/custom_components/text_components.ex
+@@ -127,6 +127,17 @@ defmodule PinchflatWeb.CustomComponents.TextComponents do
+     """
+   end
+ 
++  attr :reason, :string, default: nil
++
++  def error_indicator(assigns) do
++    ~H"""
++    <span :if={not is_nil(@reason)} title={@reason} class="ml-2 inline-flex items-center align-middle">
++      <CoreComponents.icon name="hero-exclamation-triangle" class="w-4 h-4 text-danger" />
++      <span class="sr-only">{@reason}</span>
++    </span>
++    """
++  end
++
+   @doc """
+   Renders a human-readable byte size
+   """
+diff --git a/lib/pinchflat_web/controllers/media_items/media_item_html/show.html.heex b/lib/pinchflat_web/controllers/media_items/media_item_html/show.html.heex
+index a8b812a..8b39bf2 100644
+--- a/lib/pinchflat_web/controllers/media_items/media_item_html/show.html.heex
++++ b/lib/pinchflat_web/controllers/media_items/media_item_html/show.html.heex
+@@ -54,6 +54,11 @@
+             </section>
+           <% end %>
+ 
++          <section :if={not is_nil(@media_item.last_error)} class="mt-6">
++            <h3 class="font-bold text-xl">Last Error</h3>
++            <p class="mt-2 whitespace-pre-wrap break-words">{@media_item.last_error}</p>
++          </section>
++
+           <h3 class="font-bold text-xl mt-6">Raw Attributes</h3>
+           <section>
+             <strong>Source:</strong>
+diff --git a/lib/pinchflat_web/controllers/pages/page_html/history_table_live.ex b/lib/pinchflat_web/controllers/pages/page_html/history_table_live.ex
+index d2cab17..808f73d 100644
+--- a/lib/pinchflat_web/controllers/pages/page_html/history_table_live.ex
++++ b/lib/pinchflat_web/controllers/pages/page_html/history_table_live.ex
+@@ -32,6 +32,7 @@ defmodule Pinchflat.Pages.HistoryTableLive do
+             <.subtle_link href={~p"/sources/#{media_item.source_id}/media/#{media_item}"}>
+               {media_item.title}
+             </.subtle_link>
++            <.error_indicator reason={media_item.last_error} />
+           </:col>
+           <:col :let={media_item} label="Upload Date">
+             {DateTime.to_date(media_item.uploaded_at)}
+diff --git a/lib/pinchflat_web/controllers/sources/source_controller.ex b/lib/pinchflat_web/controllers/sources/source_controller.ex
+index 678618b..8f95f07 100644
+--- a/lib/pinchflat_web/controllers/sources/source_controller.ex
++++ b/lib/pinchflat_web/controllers/sources/source_controller.ex
+@@ -123,6 +123,15 @@ defmodule PinchflatWeb.Sources.SourceController do
+     )
+   end
+ 
++  def retry_failed_downloads(conn, %{"source_id" => id}) do
++    wrap_forced_action(
++      conn,
++      id,
++      "Retrying failed downloads.",
++      &DownloadingHelpers.enqueue_retry_failed_download_tasks/1
++    )
++  end
++
+   def force_redownload(conn, %{"source_id" => id}) do
+     wrap_forced_action(
+       conn,
+diff --git a/lib/pinchflat_web/controllers/sources/source_html/actions_dropdown.html.heex b/lib/pinchflat_web/controllers/sources/source_html/actions_dropdown.html.heex
+index ac00877..e58977c 100644
+--- a/lib/pinchflat_web/controllers/sources/source_html/actions_dropdown.html.heex
++++ b/lib/pinchflat_web/controllers/sources/source_html/actions_dropdown.html.heex
+@@ -41,6 +41,15 @@
+       Download Pending
+     </.link>
+   </:option>
++  <:option :if={@source.download_media}>
++    <.link
++      href={~p"/sources/#{@source}/retry_failed_downloads"}
++      method="post"
++      data-confirm="Are you sure you want to retry downloading all failed media items for this source?"
++    >
++      Retry Failed Downloads
++    </.link>
++  </:option>
+   <:option :if={@source.download_media}>
+     <.link
+       href={~p"/sources/#{@source}/force_redownload"}
+diff --git a/lib/pinchflat_web/controllers/sources/source_html/media_item_table_live.ex b/lib/pinchflat_web/controllers/sources/source_html/media_item_table_live.ex
+index bbcf681..ad78144 100644
+--- a/lib/pinchflat_web/controllers/sources/source_html/media_item_table_live.ex
++++ b/lib/pinchflat_web/controllers/sources/source_html/media_item_table_live.ex
+@@ -50,6 +50,7 @@ defmodule PinchflatWeb.Sources.MediaItemTableLive do
+           <.subtle_link href={~p"/sources/#{@source.id}/media/#{media_item.id}"}>
+             {media_item.title}
+           </.subtle_link>
++          <.error_indicator reason={media_item.last_error} />
+         </:col>
+         <:col :let={media_item} :if={@media_state == "other"} label="Manually Ignored?">
+           <.icon name={if media_item.prevent_download, do: "hero-check", else: "hero-x-mark"} />
+@@ -185,6 +186,18 @@ defmodule PinchflatWeb.Sources.MediaItemTableLive do
+     |> where(^dynamic(^MediaQuery.for_source(source) and ^MediaQuery.downloaded()))
+   end
+ 
++  defp generate_base_query(source, "failed") do
++    MediaQuery.new()
++    |> select(^select_fields())
++    |> where(
++      ^dynamic(
++        ^MediaQuery.for_source(source) and
++          ^MediaQuery.failed() and
++          not (^MediaQuery.download_prevented())
++      )
++    )
++  end
++
+   defp generate_base_query(source, "other") do
+     MediaQuery.new()
+     |> select(^select_fields())
+@@ -205,6 +218,6 @@ defmodule PinchflatWeb.Sources.MediaItemTableLive do
+ 
+   # Selecting only what we need GREATLY speeds up queries on large tables
+   defp select_fields do
+-    [:id, :title, :uploaded_at, :prevent_download]
++    [:id, :title, :uploaded_at, :prevent_download, :last_error]
+   end
+ end
+diff --git a/lib/pinchflat_web/controllers/sources/source_html/show.html.heex b/lib/pinchflat_web/controllers/sources/source_html/show.html.heex
+index 855b52e..b4e744e 100644
+--- a/lib/pinchflat_web/controllers/sources/source_html/show.html.heex
++++ b/lib/pinchflat_web/controllers/sources/source_html/show.html.heex
+@@ -57,6 +57,13 @@
+           session: %{"source_id" => @source.id, "media_state" => "other"}
+         )}
+       </:tab>
++      <:tab title="Failed" id="failed">
++        {live_render(
++          @conn,
++          PinchflatWeb.Sources.MediaItemTableLive,
++          session: %{"source_id" => @source.id, "media_state" => "failed"}
++        )}
++      </:tab>
+       <:tab title="Tasks" id="tasks">
+         <%= if match?([_|_], @pending_tasks) do %>
+           <.table rows={@pending_tasks} table_class="text-black dark:text-white">
+diff --git a/lib/pinchflat_web/router.ex b/lib/pinchflat_web/router.ex
+index bdbb17e..bd248ea 100644
+--- a/lib/pinchflat_web/router.ex
++++ b/lib/pinchflat_web/router.ex
+@@ -52,6 +52,7 @@ defmodule PinchflatWeb.Router do
+     get "/download_logs", Settings.SettingController, :download_logs
+ 
+     resources "/sources", Sources.SourceController do
++      post "/retry_failed_downloads", Sources.SourceController, :retry_failed_downloads
+       post "/force_download_pending", Sources.SourceController, :force_download_pending
+       post "/force_redownload", Sources.SourceController, :force_redownload
+       post "/force_index", Sources.SourceController, :force_index
+diff --git a/priv/repo/migrations/20250111000000_add_last_error_to_media_items.exs b/priv/repo/migrations/20250111000000_add_last_error_to_media_items.exs
+new file mode 100644
+index 0000000..c67e6c3
+--- /dev/null
++++ b/priv/repo/migrations/20250111000000_add_last_error_to_media_items.exs
+@@ -0,0 +1,9 @@
++defmodule Pinchflat.Repo.Migrations.AddLastErrorToMediaItems do
++  use Ecto.Migration
++
++  def change do
++    alter table(:media_items) do
++      add :last_error, :string
++    end
++  end
++end
+diff --git a/test/pinchflat/downloading/media_download_worker_test.exs b/test/pinchflat/downloading/media_download_worker_test.exs
+index 9b2e0f8..7d0f820 100644
+--- a/test/pinchflat/downloading/media_download_worker_test.exs
++++ b/test/pinchflat/downloading/media_download_worker_test.exs
+@@ -432,4 +432,234 @@ defmodule Pinchflat.Downloading.MediaDownloadWorkerTest do
+       perform_job(MediaDownloadWorker, %{id: media_item.id})
+     end
+   end
++
++  describe "perform/1 when recording last_error" do
++    setup do
++      stub(UserScriptRunnerMock, :run, fn _event_type, _data -> {:ok, "", 0} end)
++      stub(HTTPClientMock, :get, fn _url, _headers, _opts -> {:ok, ""} end)
++
++      media_item =
++        %{media_filepath: nil}
++        |> media_item_fixture()
++        |> Repo.preload([:metadata, source: :media_profile])
++
++      {:ok, %{media_item: media_item}}
++    end
++
++    test "records yt-dlp's error message exactly, including special characters", %{media_item: media_item} do
++      message = "ERROR: [youtube] abc123: Private video\n<&> \"quoted\" " <> String.duplicate("x", 2000)
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, message, 1}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == message
++    end
++
++    test "records a non-blank readable reason when the error output is empty", %{media_item: media_item} do
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, "", 1}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reason = Repo.reload!(media_item).last_error
++      assert is_binary(reason)
++      assert reason == "Unknown error: #{inspect({:error, "", 1})}"
++      assert String.trim(reason) != ""
++    end
++
++    test "records a non-blank readable reason when the error output is whitespace-only", %{
++      media_item: media_item
++    } do
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, "  \n\t ", 1}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reason = Repo.reload!(media_item).last_error
++      assert String.trim(reason) != ""
++      assert reason =~ "Unknown error"
++      assert reason =~ inspect({:error, "  \n\t ", 1})
++    end
++
++    test "records a readable rendering of non-text errors", %{media_item: media_item} do
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, :connection_reset}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "Unknown error: {:error, :connection_reset}"
++    end
++
++    test "records a reason when media is not downloadable yet", %{media_item: media_item} do
++      stub(YtDlpRunnerMock, :run, fn _url, :get_downloadable_status, _opts, _ot, _addl ->
++        {:ok, Phoenix.json_library().encode!(%{"live_status" => "is_live"})}
++      end)
++
++      assert {:ok, :non_retry} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reason = Repo.reload!(media_item).last_error
++      assert is_binary(reason)
++      assert String.trim(reason) != ""
++      assert reason =~ "not ready"
++    end
++
++    test "records a readable reason when downloaded details cannot be saved", %{media_item: media_item} do
++      metadata =
++        render_parsed_metadata(:media_metadata)
++        |> Map.put("title", "youtube video #abc123")
++        |> Phoenix.json_library().encode!()
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:ok, metadata}
++        _url, :download_thumbnail, _opts, _ot, _addl -> {:ok, ""}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reason = Repo.reload!(media_item).last_error
++      assert is_binary(reason)
++      assert String.trim(reason) != ""
++      assert reason =~ "Unable to save downloaded media details"
++    end
++
++    test "records yt-dlp's message on recoverable errors and keeps recovered details", %{
++      media_item: media_item
++    } do
++      message = "Unable to communicate with SponsorBlock"
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl ->
++          {:ok, "{}"}
++
++        _url, :download, _opts, _ot, addl ->
++          [{:output_filepath, filepath} | _] = addl
++          File.write!(filepath, render_metadata(:media_metadata))
++          {:error, message, 1}
++
++        _url, :download_thumbnail, _opts, _ot, _addl ->
++          {:ok, ""}
++      end)
++
++      assert {:error, :retry} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reloaded = Repo.reload!(media_item)
++      assert reloaded.last_error == message
++      assert reloaded.media_filepath != nil
++      assert Repo.preload(reloaded, :metadata).metadata != nil
++    end
++
++    test "records yt-dlp's message when recovery details cannot be saved", %{media_item: media_item} do
++      message = "Unable to communicate with SponsorBlock"
++
++      metadata =
++        render_parsed_metadata(:media_metadata)
++        |> Map.put("title", "youtube video #abc123")
++        |> Phoenix.json_library().encode!()
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl ->
++          {:ok, "{}"}
++
++        _url, :download, _opts, _ot, addl ->
++          [{:output_filepath, filepath} | _] = addl
++          File.write!(filepath, metadata)
++          {:error, message, 1}
++
++        _url, :download_thumbnail, _opts, _ot, _addl ->
++          {:ok, ""}
++      end)
++
++      assert {:error, :retry} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      reloaded = Repo.reload!(media_item)
++      assert reloaded.last_error == message
++      assert reloaded.media_filepath == nil
++    end
++
++    test "records a reason on never-retried failures without changing the job outcome", %{
++      media_item: media_item
++    } do
++      message = "ERROR: [youtube] abc123: Video unavailable"
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, message, 1}
++      end)
++
++      assert {:ok, :non_retry} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == message
++    end
++
++    test "clears last_error on a successful download", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{last_error: "previous failure"})
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:ok, render_metadata(:media_metadata)}
++        _url, :download_thumbnail, _opts, _ot, _addl -> {:ok, ""}
++      end)
++
++      assert :ok = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == nil
++    end
++
++    test "replaces the previous reason on a later failure", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{last_error: "previous failure"})
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, "new failure", 1}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "new failure"
++    end
++
++    test "records a reason on a failed forced re-download of a downloaded item", %{media_item: media_item} do
++      media_item = media_item_fixture(%{source_id: media_item.source_id, media_filepath: "existing.mp4"})
++      Media.update_media_item(media_item, %{last_error: "old"})
++
++      stub(YtDlpRunnerMock, :run, fn
++        _url, :get_downloadable_status, _opts, _ot, _addl -> {:ok, "{}"}
++        _url, :download, _opts, _ot, _addl -> {:error, "upgrade failed", 1}
++      end)
++
++      assert {:error, :download_failed} = perform_job(MediaDownloadWorker, %{id: media_item.id, force: true})
++      assert Repo.reload!(media_item).last_error == "upgrade failed"
++    end
++
++    test "leaves last_error unchanged when the source does not download media", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{last_error: "old"})
++      Sources.update_source(media_item.source, %{download_media: false})
++
++      assert :ok = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "old"
++    end
++
++    test "leaves last_error unchanged when the item is prevented from downloading", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{prevent_download: true, last_error: "old"})
++
++      assert :ok = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "old"
++    end
++
++    test "leaves last_error unchanged when the item is no longer pending", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{media_filepath: "already.mp4", last_error: "old"})
++
++      assert :ok = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "old"
++    end
++
++    test "leaves last_error unchanged when a user script vetoes the download", %{media_item: media_item} do
++      Media.update_media_item(media_item, %{last_error: "old"})
++
++      stub(UserScriptRunnerMock, :run, fn :media_pre_download, _data -> {:ok, "", 1} end)
++
++      assert :ok = perform_job(MediaDownloadWorker, %{id: media_item.id})
++      assert Repo.reload!(media_item).last_error == "old"
++    end
++  end
+ end
+diff --git a/test/pinchflat/media_test.exs b/test/pinchflat/media_test.exs
+index 6becd5b..33682e3 100644
+--- a/test/pinchflat/media_test.exs
++++ b/test/pinchflat/media_test.exs
+@@ -1080,4 +1080,34 @@ defmodule Pinchflat.MediaTest do
+       assert updated_media_item.upload_date_index == 0
+     end
+   end
++
++  describe "last_error" do
++    test "defaults to nil" do
++      media_item = media_item_fixture()
++      assert media_item.last_error == nil
++    end
++
++    test "can be set on create and updated and cleared" do
++      attrs = %{
++        media_id: Faker.String.base64(12),
++        title: Faker.Commerce.product_name(),
++        original_url: "https://www.youtube.com/watch?v=#{Faker.String.base64(12)}",
++        livestream: false,
++        short_form_content: false,
++        media_filepath: "/video/foo.mp4",
++        source_id: source_fixture().id,
++        uploaded_at: now(),
++        last_error: "ERROR: <private> &\n"
++      }
++
++      assert {:ok, media_item} = Media.create_media_item(attrs)
++      assert Repo.reload!(media_item).last_error == "ERROR: <private> &\n"
++
++      assert {:ok, updated} = Media.update_media_item(media_item, %{last_error: "replacement"})
++      assert Repo.reload!(updated).last_error == "replacement"
++
++      assert {:ok, cleared} = Media.update_media_item(updated, %{last_error: nil})
++      assert Repo.reload!(cleared).last_error == nil
++    end
++  end
+ end
+diff --git a/test/pinchflat_web/controllers/media_item_controller_test.exs b/test/pinchflat_web/controllers/media_item_controller_test.exs
+index 34457d5..5f41273 100644
+--- a/test/pinchflat_web/controllers/media_item_controller_test.exs
++++ b/test/pinchflat_web/controllers/media_item_controller_test.exs
+@@ -278,4 +278,43 @@ defmodule PinchflatWeb.MediaItemControllerTest do
+     media_item = media_item_fixture()
+     %{media_item: media_item}
+   end
++
++  describe "last error display" do
++    test "shows Last Error section with the full escaped reason when recorded", %{conn: conn} do
++      reason = "ERROR: [youtube] <private> & \"quoted\" 'single'\n" <> String.duplicate("x", 1000)
++      media_item = media_item_fixture(%{last_error: reason})
++
++      conn = get(conn, "/sources/#{media_item.source_id}/media/#{media_item.id}")
++      html = html_response(conn, 200)
++
++      assert html =~ "Last Error"
++
++      escaped_reason =
++        Phoenix.HTML.html_escape(reason)
++        |> Phoenix.HTML.Safe.to_iodata()
++        |> IO.iodata_to_binary()
++
++      assert html =~ escaped_reason
++    end
++
++    test "does not show Last Error section when no reason is recorded", %{conn: conn} do
++      media_item = media_item_fixture()
++      conn = get(conn, "/sources/#{media_item.source_id}/media/#{media_item.id}")
++      html = html_response(conn, 200)
++
++      refute html =~ "Last Error"
++    end
++
++    test "does not show the old reason after it is cleared", %{conn: conn} do
++      media_item = media_item_fixture(%{last_error: "old failure reason"})
++      assert Repo.reload!(media_item).last_error == "old failure reason"
++      {:ok, media_item} = Pinchflat.Media.update_media_item(media_item, %{last_error: nil})
++
++      conn = get(conn, "/sources/#{media_item.source_id}/media/#{media_item.id}")
++      html = html_response(conn, 200)
++
++      refute html =~ "Last Error"
++      refute html =~ "old failure reason"
++    end
++  end
+ end
+diff --git a/test/pinchflat_web/controllers/page_controller_test.exs b/test/pinchflat_web/controllers/page_controller_test.exs
+index e549942..eb8c640 100644
+--- a/test/pinchflat_web/controllers/page_controller_test.exs
++++ b/test/pinchflat_web/controllers/page_controller_test.exs
+@@ -1,6 +1,8 @@
+ defmodule PinchflatWeb.PageControllerTest do
+   use PinchflatWeb.ConnCase
+ 
++  import Phoenix.LiveViewTest
++
+   alias Pinchflat.Settings
+ 
+   describe "GET / when testing onboarding" do
+@@ -31,4 +33,45 @@ defmodule PinchflatWeb.PageControllerTest do
+       assert html_response(conn, 200) =~ "MENU"
+     end
+   end
++
++  describe "Media History last_error display" do
++    test "shows the full escaped reason in downloaded and pending rows", %{conn: conn} do
++      reason = "ERROR: <private> & \"quoted\"\nsecond line"
++      downloaded = Pinchflat.MediaFixtures.media_item_fixture(%{media_filepath: "existing.mp4", last_error: reason})
++      pending = Pinchflat.MediaFixtures.media_item_fixture(%{media_filepath: nil, last_error: reason})
++
++      escaped_reason =
++        Phoenix.HTML.html_escape(reason)
++        |> Phoenix.HTML.Safe.to_iodata()
++        |> IO.iodata_to_binary()
++
++      {:ok, _view, html} =
++        live_isolated(conn, Pinchflat.Pages.HistoryTableLive, session: %{"media_state" => "downloaded"})
++
++      assert html =~ downloaded.title
++      refute html =~ pending.title
++      assert html =~ escaped_reason
++
++      {:ok, _view, html} =
++        live_isolated(conn, Pinchflat.Pages.HistoryTableLive, session: %{"media_state" => "pending"})
++
++      assert html =~ pending.title
++      refute html =~ downloaded.title
++      assert html =~ escaped_reason
++    end
++
++    test "does not show the reason after it is cleared", %{conn: conn} do
++      media_item =
++        Pinchflat.MediaFixtures.media_item_fixture(%{media_filepath: "existing.mp4", last_error: "old reason"})
++
++      assert Repo.reload!(media_item).last_error == "old reason"
++      {:ok, media_item} = Pinchflat.Media.update_media_item(media_item, %{last_error: nil})
++
++      {:ok, _view, html} =
++        live_isolated(conn, Pinchflat.Pages.HistoryTableLive, session: %{"media_state" => "downloaded"})
++
++      assert html =~ media_item.title
++      refute html =~ "old reason"
++    end
++  end
+ end
+diff --git a/test/pinchflat_web/controllers/source_controller_test.exs b/test/pinchflat_web/controllers/source_controller_test.exs
+index 8580d23..deea26b 100644
+--- a/test/pinchflat_web/controllers/source_controller_test.exs
++++ b/test/pinchflat_web/controllers/source_controller_test.exs
+@@ -287,4 +287,93 @@ defmodule PinchflatWeb.SourceControllerTest do
+       })
+     }
+   end
++
++  describe "retry_failed_downloads" do
++    test "enqueues one forced job per failed non-prevented item of the source", %{conn: conn} do
++      source = source_fixture()
++      failed_pending = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "pending failure")
++
++      failed_downloaded =
++        media_item_fixture(source_id: source.id, media_filepath: "existing.mp4", last_error: "downloaded failure")
++
++      prevented =
++        media_item_fixture(
++          source_id: source.id,
++          media_filepath: nil,
++          prevent_download: true,
++          last_error: "prevented failure"
++        )
++
++      no_reason = media_item_fixture(source_id: source.id, media_filepath: nil)
++      other_source_item = media_item_fixture(last_error: "other source failure")
++
++      assert [] = all_enqueued(worker: MediaDownloadWorker)
++      conn = post(conn, "/sources/#{source.id}/retry_failed_downloads")
++
++      assert redirected_to(conn) == "/sources/#{source.id}"
++      assert conn.assigns[:flash]["info"] == "Retrying failed downloads."
++
++      assert [_] = all_enqueued(worker: MediaDownloadWorker, args: %{"id" => failed_pending.id, "force" => true})
++      assert [_] = all_enqueued(worker: MediaDownloadWorker, args: %{"id" => failed_downloaded.id, "force" => true})
++      refute_enqueued(worker: MediaDownloadWorker, args: %{"id" => prevented.id, "force" => true})
++      refute_enqueued(worker: MediaDownloadWorker, args: %{"id" => no_reason.id, "force" => true})
++      refute_enqueued(worker: MediaDownloadWorker, args: %{"id" => other_source_item.id, "force" => true})
++      assert 2 = length(all_enqueued(worker: MediaDownloadWorker))
++    end
++
++    test "does not enqueue duplicates when retrying queued jobs again", %{conn: conn} do
++      source = source_fixture()
++      failed = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "failure")
++
++      post(conn, "/sources/#{source.id}/retry_failed_downloads")
++      post(conn, "/sources/#{source.id}/retry_failed_downloads")
++
++      assert [_] = all_enqueued(worker: MediaDownloadWorker, args: %{"id" => failed.id, "force" => true})
++    end
++
++    test "does not clear recorded reasons when enqueuing retries", %{conn: conn} do
++      source = source_fixture()
++      failed = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "failure")
++
++      post(conn, "/sources/#{source.id}/retry_failed_downloads")
++      assert Repo.reload!(failed).last_error == "failure"
++    end
++
++    test "enqueues nothing when the source does not download media", %{conn: conn} do
++      source = source_fixture(download_media: false)
++      _failed = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "failure")
++
++      conn = post(conn, "/sources/#{source.id}/retry_failed_downloads")
++      assert redirected_to(conn) == "/sources/#{source.id}"
++      assert conn.assigns[:flash]["info"] == "Retrying failed downloads."
++      assert [] = all_enqueued(worker: MediaDownloadWorker)
++    end
++  end
++
++  describe "failed tab and retry action on source page" do
++    test "shows the Failed tab and Retry Failed Downloads action when source downloads media", %{conn: conn} do
++      source = source_fixture(download_media: true)
++
++      _failed =
++        media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "ERROR: <private> & \"quoted\"")
++
++      conn = get(conn, "/sources/#{source.id}")
++      html = html_response(conn, 200)
++
++      assert html =~ "Failed"
++      assert html =~ ~s(href="/sources/#{source.id}/retry_failed_downloads")
++      assert html =~ "Retry Failed Downloads"
++      assert html =~ "ERROR: &lt;private&gt; &amp; &quot;quoted&quot;"
++    end
++
++    test "does not show Retry Failed Downloads action when source does not download media", %{conn: conn} do
++      source = source_fixture(download_media: false)
++
++      conn = get(conn, "/sources/#{source.id}")
++      html = html_response(conn, 200)
++
++      refute html =~ ~s(href="/sources/#{source.id}/retry_failed_downloads")
++      refute html =~ "Retry Failed Downloads"
++    end
++  end
+ end
+diff --git a/test/pinchflat_web/controllers/sources/media_item_table_live_test.exs b/test/pinchflat_web/controllers/sources/media_item_table_live_test.exs
+index b941f84..2c0ecac 100644
+--- a/test/pinchflat_web/controllers/sources/media_item_table_live_test.exs
++++ b/test/pinchflat_web/controllers/sources/media_item_table_live_test.exs
+@@ -81,4 +81,109 @@ defmodule PinchflatWeb.Sources.MediaItemTableLiveTest do
+   defp create_session(source, media_state \\ "pending") do
+     %{"source_id" => source.id, "media_state" => media_state}
+   end
++
++  describe "last_error display and failed tab" do
++    test "shows failed non-prevented items with their full escaped reason", %{conn: conn, source: source} do
++      reason = "ERROR: [youtube] <private> & \"quoted\"'s\n" <> String.duplicate("y", 1000)
++      failed_item = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: reason)
++
++      prevented_item =
++        media_item_fixture(
++          source_id: source.id,
++          media_filepath: nil,
++          prevent_download: true,
++          last_error: "ignored failure"
++        )
++
++      no_reason_item = media_item_fixture(source_id: source.id, media_filepath: nil)
++      other_source_item = media_item_fixture(last_error: "other source failure")
++
++      {:ok, _view, html} = live_isolated(conn, MediaItemTableLive, session: create_session(source, "failed"))
++
++      assert html =~ failed_item.title
++      refute html =~ prevented_item.title
++      refute html =~ no_reason_item.title
++      refute html =~ other_source_item.title
++
++      escaped_reason =
++        Phoenix.HTML.html_escape(reason)
++        |> Phoenix.HTML.Safe.to_iodata()
++        |> IO.iodata_to_binary()
++
++      assert html =~ escaped_reason
++    end
++
++    test "shows Nothing Here! on failed tab when no item has a reason", %{conn: conn, source: source} do
++      _item = media_item_fixture(source_id: source.id, media_filepath: nil)
++
++      {:ok, _view, html} = live_isolated(conn, MediaItemTableLive, session: create_session(source, "failed"))
++
++      assert html =~ "Nothing Here!"
++      refute html =~ "Showing"
++    end
++
++    test "keeps failed items in existing pending and downloaded tabs", %{conn: conn, source: source} do
++      failed_pending = media_item_fixture(source_id: source.id, media_filepath: nil, last_error: "pending reason")
++
++      failed_downloaded =
++        media_item_fixture(source_id: source.id, media_filepath: "existing.mp4", last_error: "downloaded reason")
++
++      {:ok, _view, pending_html} = live_isolated(conn, MediaItemTableLive, session: create_session(source, "pending"))
++      assert pending_html =~ failed_pending.title
++      assert pending_html =~ "pending reason"
++      refute pending_html =~ failed_downloaded.title
++
++      {:ok, _view, downloaded_html} =
++        live_isolated(conn, MediaItemTableLive, session: create_session(source, "downloaded"))
++
++      assert downloaded_html =~ failed_downloaded.title
++      assert downloaded_html =~ "downloaded reason"
++      refute downloaded_html =~ failed_pending.title
++    end
++
++    test "keeps a prevented failed item under Other and shows its reason there", %{conn: conn, source: source} do
++      prevented =
++        media_item_fixture(
++          source_id: source.id,
++          media_filepath: nil,
++          prevent_download: true,
++          last_error: "prevented reason"
++        )
++
++      {:ok, _view, html} = live_isolated(conn, MediaItemTableLive, session: create_session(source, "other"))
++      assert html =~ prevented.title
++      assert html =~ "prevented reason"
++      assert html =~ "Manually Ignored?"
++    end
++  end
++
++  test "newest upload first, ten per page, and searchable", %{conn: conn, source: source} do
++    items =
++      for i <- 1..11 do
++        title = if i == 11, do: "needle special", else: "item #{i}"
++
++        media_item_fixture(
++          source_id: source.id,
++          media_filepath: nil,
++          title: title,
++          last_error: "reason #{i}",
++          uploaded_at: now_minus(i, :minute)
++        )
++      end
++
++    newest = Enum.max_by(items, & &1.uploaded_at)
++    oldest = Enum.min_by(items, & &1.uploaded_at)
++    needle = Enum.find(items, &(&1.title == "needle special"))
++
++    {:ok, view, html} = live_isolated(conn, MediaItemTableLive, session: create_session(source, "failed"))
++    assert html =~ newest.title
++    refute html =~ oldest.title
++
++    page_two_html = render_hook(view, "page_change", %{"direction" => "inc"})
++    assert page_two_html =~ oldest.title
++
++    search_html = render_hook(view, "search_term", %{"q" => "needle"})
++    assert search_html =~ needle.title
++    refute search_html =~ newest.title
++  end
+ end

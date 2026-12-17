@@ -1,0 +1,352 @@
+diff --git a/lib/plausible/application.ex b/lib/plausible/application.ex
+index 2bae31a..0fc99be 100644
+--- a/lib/plausible/application.ex
++++ b/lib/plausible/application.ex
+@@ -164,7 +164,7 @@ defmodule Plausible.Application do
+           adapter_opts: [
+             n_lock_partitions: 1,
+             ttl_check_interval: false,
+-            ets_options: [:bag, read_concurrency: true]
++            ets_options: [read_concurrency: true]
+           ],
+           warmers: [
+             refresh_all:
+diff --git a/lib/plausible/cache.ex b/lib/plausible/cache.ex
+index c03c96b..4987ef2 100644
+--- a/lib/plausible/cache.ex
++++ b/lib/plausible/cache.ex
+@@ -149,9 +149,15 @@ defmodule Plausible.Cache do
+       def merge_items(new_items, opts) do
+         new_items = unwrap_cache_keys(new_items)
+         cache_name = Keyword.get(opts, :cache_name, name())
+-        :ok = Adapter.put_many(cache_name, new_items)
++        delete_stale_items? = Keyword.get(opts, :delete_stale_items?, true)
+ 
+-        if Keyword.get(opts, :delete_stale_items?, true) do
++        replace_existing_keys? =
++          Keyword.get(opts, :replace_existing_keys?, delete_stale_items?)
++
++        :ok =
++          Adapter.put_many(cache_name, new_items, replace_existing_keys?: replace_existing_keys?)
++
++        if delete_stale_items? do
+           old_keys = Adapter.keys(cache_name)
+ 
+           new = MapSet.new(Enum.into(new_items, [], fn {k, _} -> k end))
+@@ -167,6 +173,8 @@ defmodule Plausible.Cache do
+         :ok
+       end
+ 
++      defoverridable merge_items: 2
++
+       @spec child_spec(Keyword.t()) :: Supervisor.child_spec()
+       def child_spec(opts) do
+         cache_name = Keyword.get(opts, :cache_name, name())
+diff --git a/lib/plausible/cache/adapter.ex b/lib/plausible/cache/adapter.ex
+index fb0f62f..1ba664a 100644
+--- a/lib/plausible/cache/adapter.ex
++++ b/lib/plausible/cache/adapter.ex
+@@ -87,6 +87,11 @@ defmodule Plausible.Cache.Adapter do
+   @spec put(atom(), any(), any()) :: any()
+   def put(cache_name, key, value, _opts \\ []) do
+     full_cache_name = get_name(cache_name, key)
++
++    if bag_or_duplicate_bag?(full_cache_name) do
++      :ok = ConCache.dirty_delete(full_cache_name, key)
++    end
++
+     :ok = ConCache.dirty_put(full_cache_name, key, value)
+ 
+     value
+@@ -96,12 +101,24 @@ defmodule Plausible.Cache.Adapter do
+       nil
+   end
+ 
+-  @spec put_many(atom(), [any()]) :: :ok
+-  def put_many(cache_name, items) when is_list(items) do
++  @spec put_many(atom(), [any()], Keyword.t()) :: :ok
++  def put_many(cache_name, items, opts \\ [])
++
++  def put_many(cache_name, items, opts) when is_list(items) do
+     items
+     |> Enum.group_by(fn {key, _} -> get_name(cache_name, key) end)
+     |> Enum.each(fn {full_cache_name, items} ->
+-      true = :ets.insert(ConCache.ets(full_cache_name), items)
++      ets = ConCache.ets(full_cache_name)
++
++      if Keyword.get(opts, :replace_existing_keys?, false) and
++           :ets.info(ets, :type) in [:bag, :duplicate_bag] do
++        items
++        |> Enum.map(fn {key, _} -> key end)
++        |> Enum.uniq()
++        |> Enum.each(&:ets.delete(ets, &1))
++      end
++
++      true = :ets.insert(ets, items)
+     end)
+ 
+     :ok
+@@ -111,6 +128,10 @@ defmodule Plausible.Cache.Adapter do
+       :ok
+   end
+ 
++  defp bag_or_duplicate_bag?(full_cache_name) do
++    :ets.info(ConCache.ets(full_cache_name), :type) in [:bag, :duplicate_bag]
++  end
++
+   @spec delete(atom(), any()) :: :ok
+   def delete(cache_name, key) do
+     full_cache_name = get_name(cache_name, key)
+diff --git a/lib/plausible_web/tracker.ex b/lib/plausible_web/tracker.ex
+index 6003613..3f77198 100644
+--- a/lib/plausible_web/tracker.ex
++++ b/lib/plausible_web/tracker.ex
+@@ -118,7 +118,17 @@ defmodule PlausibleWeb.Tracker do
+       |> Oban.insert!()
+     end
+   else
+-    def purge_tracker_script_cache!(_site), do: nil
++    def purge_tracker_script_cache!(site) do
++      tracker_script_configuration = get_or_create_tracker_script_configuration!(site)
++
++      case get_tracker_script_configuration_by_id(tracker_script_configuration.id) do
++        %TrackerScriptConfiguration{} = reloaded_config ->
++          :ok = broadcast_script_upsert(reloaded_config)
++
++        _ ->
++          :ok
++      end
++    end
+   end
+ 
+   def get_tracker_script_configuration(site) do
+diff --git a/lib/plausible_web/tracker_script_cache.ex b/lib/plausible_web/tracker_script_cache.ex
+index 89e894d..30a5ad7 100644
+--- a/lib/plausible_web/tracker_script_cache.ex
++++ b/lib/plausible_web/tracker_script_cache.ex
+@@ -60,4 +60,8 @@ defmodule PlausibleWeb.TrackerScriptCache do
+         ]
+     end)
+   end
++
++  def merge_items(new_items, opts) do
++    super(new_items, Keyword.put(opts, :replace_existing_keys?, true))
++  end
+ end
+diff --git a/test/plausible/cache_test.exs b/test/plausible/cache_test.exs
+index b8c62be..396a1f6 100644
+--- a/test/plausible/cache_test.exs
++++ b/test/plausible/cache_test.exs
+@@ -124,6 +124,46 @@ defmodule Plausible.CacheTest do
+                {ExampleCache.get("item1", cache_name: test, force?: true) == :item1, :ok}
+              end)
+     end
++
++    test "merging replaces changed items in bag caches", %{test: test} do
++      {:ok, _} =
++        Supervisor.start_link(
++          [
++            {ExampleCache, [cache_name: test, child_id: :bag_cache_test, ets_options: [:bag]]}
++          ],
++          strategy: :one_for_one,
++          name: :"cache_supervisor_#{test}"
++        )
++
++      :ok = ExampleCache.merge_items([{"item1", :item1}], cache_name: test)
++      :ok = ExampleCache.merge_items([{"item1", :changed}], cache_name: test)
++
++      assert ExampleCache.get("item1", cache_name: test, force?: true) == :changed
++    end
++
++    test "broadcast_put replaces all values for a key in bag caches", %{test: test} do
++      {:ok, _} =
++        Supervisor.start_link(
++          [
++            {ExampleCache,
++             [cache_name: test, child_id: :bag_broadcast_cache_test, ets_options: [:bag]]}
++          ],
++          strategy: :one_for_one,
++          name: :"cache_supervisor_#{test}"
++        )
++
++      :ok = ExampleCache.broadcast_put("item1", :item1, cache_name: test)
++
++      assert eventually(fn ->
++               {ExampleCache.get("item1", cache_name: test, force?: true) == :item1, :ok}
++             end)
++
++      :ok = ExampleCache.broadcast_put("item1", :changed, cache_name: test)
++
++      assert eventually(fn ->
++               {ExampleCache.get("item1", cache_name: test, force?: true) == :changed, :ok}
++             end)
++    end
+   end
+ 
+   describe "warming the cache" do
+diff --git a/test/plausible_web/plugs/tracker_plug_test.exs b/test/plausible_web/plugs/tracker_plug_test.exs
+index 488b5b2..138a4c3 100644
+--- a/test/plausible_web/plugs/tracker_plug_test.exs
++++ b/test/plausible_web/plugs/tracker_plug_test.exs
+@@ -135,3 +135,161 @@ defmodule PlausibleWeb.TrackerPlugTest do
+     |> response(200)
+   end
+ end
++
++defmodule PlausibleWeb.TrackerPlugCacheTest do
++  use PlausibleWeb.ConnCase, async: false
++
++  alias Plausible.Repo
++  alias Plausible.Site.TrackerScriptConfiguration
++  alias PlausibleWeb.Tracker
++  alias PlausibleWeb.TrackerScriptCache
++
++  setup do
++    original_cache_env = Application.get_env(:plausible, Plausible.Cache)
++    Application.put_env(:plausible, Plausible.Cache, enabled: true)
++    :ets.delete_all_objects(ConCache.ets(:tracker_script_cache))
++
++    on_exit(fn ->
++      Application.put_env(:plausible, Plausible.Cache, original_cache_env)
++      :ets.delete_all_objects(ConCache.ets(:tracker_script_cache))
++    end)
++
++    :ok
++  end
++
++  test "dedicated scripts follow configuration writes", %{conn: conn} do
++    site = new_site(domain: "tracked.example.com")
++
++    config =
++      Tracker.update_script_configuration!(
++        site,
++        %{
++          installation_type: :manual,
++          outbound_links: true,
++          file_downloads: true,
++          form_submissions: true
++        },
++        :installation
++      )
++
++    assert eventually(fn ->
++             body = get(conn, "/js/#{config.id}.js") |> response(200)
++
++             {
++               String.contains?(body, ~s(domain:"tracked.example.com")) and
++                 String.contains?(body, "fileDownloads:!0") and
++                 String.contains?(body, "outboundLinks:!0"),
++               :ok
++             }
++           end)
++
++    config =
++      Tracker.update_script_configuration!(
++        site,
++        %{outbound_links: false, file_downloads: false},
++        :installation
++      )
++
++    assert eventually(fn ->
++             body = get(conn, "/js/#{config.id}.js") |> response(200)
++
++             {
++               String.contains?(body, ~s(domain:"tracked.example.com")) and
++                 not String.contains?(body, "fileDownloads:!0") and
++                 not String.contains?(body, "outboundLinks:!0"),
++               :ok
++             }
++           end)
++
++    config =
++      Tracker.update_script_configuration!(
++        site,
++        %{outbound_links: true, file_downloads: true},
++        :installation
++      )
++
++    assert eventually(fn ->
++             body = get(conn, "/js/#{config.id}.js") |> response(200)
++
++             {
++               String.contains?(body, ~s(domain:"tracked.example.com")) and
++                 String.contains?(body, "fileDownloads:!0") and
++                 String.contains?(body, "outboundLinks:!0"),
++               :ok
++             }
++           end)
++  end
++
++  test "cache refreshes pick up configuration changes made outside the cache", %{conn: conn} do
++    site1 = new_site(domain: "one.example.com")
++    site2 = new_site(domain: "two.example.com")
++
++    config1 =
++      Tracker.update_script_configuration!(
++        site1,
++        %{
++          installation_type: :manual,
++          outbound_links: false,
++          file_downloads: false,
++          form_submissions: true
++        },
++        :installation
++      )
++
++    config2 =
++      Tracker.update_script_configuration!(
++        site2,
++        %{
++          installation_type: :manual,
++          outbound_links: false,
++          file_downloads: true,
++          form_submissions: true
++        },
++        :installation
++      )
++
++    assert eventually(fn ->
++             body = get(conn, "/js/#{config1.id}.js") |> response(200)
++             {String.contains?(body, ~s(domain:"one.example.com")), :ok}
++           end)
++
++    config1 =
++      Repo.get!(TrackerScriptConfiguration, config1.id)
++      |> Ecto.Changeset.change(outbound_links: true, file_downloads: true)
++      |> Repo.update!()
++
++    Enum.reduce([true, false, true], config1, fn flag, cfg ->
++      cfg =
++        cfg
++        |> Ecto.Changeset.change(outbound_links: flag, file_downloads: flag)
++        |> Repo.update!()
++
++      :ok = TrackerScriptCache.refresh_updated_recently()
++      :ok = TrackerScriptCache.refresh_all()
++      :ok = TrackerScriptCache.refresh_all()
++
++      body1 = get(conn, "/js/#{cfg.id}.js") |> response(200)
++
++      assert String.contains?(body1, ~s(domain:"one.example.com"))
++
++      assert String.contains?(body1, "outboundLinks:!0") == flag
++      assert String.contains?(body1, "fileDownloads:!0") == flag
++
++      body2 = get(conn, "/js/#{config2.id}.js") |> response(200)
++
++      assert String.contains?(body2, ~s(domain:"two.example.com"))
++      refute String.contains?(body2, "outboundLinks:!0")
++      assert String.contains?(body2, "fileDownloads:!0")
++
++      cfg
++    end)
++  end
++
++  test "unknown dedicated tracker id still returns not found", %{conn: conn} do
++    :ok = TrackerScriptCache.refresh_all()
++
++    conn
++    |> get("/js/pa-unknown-tracker-id.js")
++    |> response(404)
++  end
++end

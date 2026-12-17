@@ -1,0 +1,598 @@
+diff --git a/lib/absinthe/blueprint/schema.ex b/lib/absinthe/blueprint/schema.ex
+index cbaedb4..ff44b72 100644
+--- a/lib/absinthe/blueprint/schema.ex
++++ b/lib/absinthe/blueprint/schema.ex
+@@ -117,7 +117,8 @@ defmodule Absinthe.Blueprint.Schema do
+     Schema.InterfaceTypeDefinition,
+     Schema.UnionTypeDefinition,
+     Schema.EnumValueDefinition,
+-    Schema.TypeExtensionDefinition
++    Schema.TypeExtensionDefinition,
++    Schema.SchemaDeclaration
+   ]
+ 
+   defp build_types([%module{} = type | rest], stack, buff) when module in @simple_open do
+@@ -196,7 +197,8 @@ defmodule Absinthe.Blueprint.Schema do
+     Schema.InterfaceTypeDefinition,
+     Schema.ObjectTypeDefinition,
+     Schema.ScalarTypeDefinition,
+-    Schema.UnionTypeDefinition
++    Schema.UnionTypeDefinition,
++    Schema.SchemaDeclaration
+   ]
+   defp build_types(
+          [:close | rest],
+@@ -210,6 +212,20 @@ defmodule Absinthe.Blueprint.Schema do
+     build_types(rest, [%{extend | definition: def} | stack], buff)
+   end
+ 
++  defp build_types(
++         [:close | rest],
++         [%Schema.FieldDefinition{} = field, %Schema.SchemaDeclaration{} = decl | stack],
++         buff
++       ) do
++    field =
++      field
++      |> Map.update!(:middleware, &Enum.reverse/1)
++      |> Map.update!(:arguments, &Enum.reverse/1)
++      |> Map.update!(:triggers, &{:%{}, [], &1})
++
++    build_types(rest, [push(decl, :field_definitions, field) | stack], buff)
++  end
++
+   defp build_types([:close | rest], [%Schema.FieldDefinition{} = field, obj | stack], buff) do
+     field =
+       field
+@@ -266,6 +282,16 @@ defmodule Absinthe.Blueprint.Schema do
+     build_types(rest, [schema | stack], buff)
+   end
+ 
++  defp build_types(
++         [:close | rest],
++         [%Schema.SchemaDeclaration{} = declaration, %Schema.SchemaDefinition{} = schema | stack],
++         buff
++       ) do
++    declaration = Map.update!(declaration, :field_definitions, &Enum.reverse/1)
++    schema = push(schema, :type_definitions, declaration)
++    build_types(rest, [schema | stack], buff)
++  end
++
+   defp build_types([:close | rest], [%Schema.ScalarTypeDefinition{} = type, schema | stack], buff) do
+     schema = push(schema, :type_definitions, type)
+     build_types(rest, [schema | stack], buff)
+diff --git a/lib/absinthe/blueprint/transform.ex b/lib/absinthe/blueprint/transform.ex
+index 3b4bbe2..99727a3 100644
+--- a/lib/absinthe/blueprint/transform.ex
++++ b/lib/absinthe/blueprint/transform.ex
+@@ -90,8 +90,10 @@ defmodule Absinthe.Blueprint.Transform do
+       :directive_definitions,
+       :type_definitions,
+       :type_extensions,
+-      :directives
++      :directives,
++      :schema_declaration
+     ],
++    Blueprint.Schema.SchemaDeclaration => [:directives, :field_definitions],
+     Blueprint.Schema.TypeExtensionDefinition => [:definition],
+     Blueprint.Schema.UnionTypeDefinition => [:directives, :types]
+   }
+diff --git a/lib/absinthe/phase/schema/apply_declaration.ex b/lib/absinthe/phase/schema/apply_declaration.ex
+index f0b4e58..dfa8eee 100644
+--- a/lib/absinthe/phase/schema/apply_declaration.ex
++++ b/lib/absinthe/phase/schema/apply_declaration.ex
+@@ -3,11 +3,14 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+ 
+   use Absinthe.Phase
+   alias Absinthe.Blueprint
++  alias Absinthe.Blueprint.Schema
+ 
+   @type operation :: :query | :mutation | :subscription
+ 
+   @type root_mappings :: %{operation() => Blueprint.TypeReference.Name.t()}
+ 
++  @operations ~w(query mutation subscription)a
++
+   def run(blueprint, _opts) do
+     blueprint = process(blueprint)
+     {:ok, blueprint}
+@@ -32,34 +35,133 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+         &match?(%Blueprint.Schema.SchemaDeclaration{}, &1)
+       )
+ 
+-    # Remove declaration
+-    schema_definition = %{schema_definition | type_definitions: type_defs}
++    {schema_extensions, type_extensions} =
++      Enum.split_with(schema_definition.type_extensions, &schema_extension?/1)
++
++    schema_definition = %{
++      schema_definition
++      | type_definitions: type_defs,
++        type_extensions: type_extensions
++    }
+ 
+     case declarations do
+       [declaration] ->
+-        root_mappings =
+-          declaration
+-          |> extract_root_mappings
+-
+-        %{
+-          schema_definition
+-          | type_definitions:
+-              Enum.map(schema_definition.type_definitions, &maybe_mark_root(&1, root_mappings)),
+-            schema_declaration: declaration
+-        }
++        apply_written_declaration(schema_definition, declaration, schema_extensions)
+ 
+       [] ->
+-        schema_definition
+-
+-      [_first | extra_declarations] ->
+-        extra_declarations
+-        |> Enum.reduce(schema_definition, fn declaration, acc ->
+-          acc
+-          |> put_error(error(declaration))
+-        end)
++        apply_inferred_declaration(schema_definition, schema_extensions)
++
++      [first | extra_declarations] ->
++        schema_definition =
++          extra_declarations
++          |> Enum.reduce(schema_definition, fn declaration, acc ->
++            acc
++            |> put_error(error(declaration))
++          end)
++
++        apply_written_declaration(schema_definition, first, schema_extensions)
++    end
++  end
++
++  defp schema_extension?(%Schema.TypeExtensionDefinition{
++         definition: %Schema.SchemaDeclaration{}
++       }) do
++    true
++  end
++
++  defp schema_extension?(_), do: false
++
++  defp apply_written_declaration(schema_definition, declaration, schema_extensions) do
++    {declaration, schema_definition} =
++      merge_extensions(schema_definition, declaration, schema_extensions)
++
++    schema_definition = mark_roots(schema_definition, declaration.field_definitions)
++
++    %{
++      schema_definition
++      | schema_declaration: declaration,
++        description: declaration.description
++    }
++  end
++
++  defp apply_inferred_declaration(schema_definition, []) do
++    schema_definition
++  end
++
++  defp apply_inferred_declaration(schema_definition, schema_extensions) do
++    {extension_directives, extension_fields} =
++      Enum.reduce(schema_extensions, {[], []}, fn %{definition: definition}, {directives, fields} ->
++        {directives ++ definition.directives, fields ++ definition.field_definitions}
++      end)
++
++    base_fields = inferred_root_fields(schema_definition.type_definitions)
++
++    fields =
++      Enum.reduce(extension_fields, base_fields, fn field, acc ->
++        if Enum.any?(acc, &(&1.identifier == field.identifier)) do
++          Enum.map(acc, fn existing ->
++            if existing.identifier == field.identifier, do: field, else: existing
++          end)
++        else
++          acc ++ [field]
++        end
++      end)
++
++    schema_definition = mark_roots(schema_definition, extension_fields)
++
++    declaration = %Schema.SchemaDeclaration{
++      field_definitions: fields,
++      directives: extension_directives,
++      module: schema_definition.module,
++      __reference__: schema_definition.__reference__
++    }
++
++    %{
++      schema_definition
++      | schema_declaration: declaration,
++        description: nil
++    }
++  end
++
++  defp inferred_root_fields(type_definitions) do
++    for operation <- @operations,
++        root = Enum.find(type_definitions, &match_root_object(&1, operation)) do
++      %Schema.FieldDefinition{
++        name: Atom.to_string(operation),
++        identifier: operation,
++        type: operation,
++        module: root.module,
++        __reference__: root.__reference__
++      }
+     end
+   end
+ 
++  defp match_root_object(%Schema.ObjectTypeDefinition{identifier: identifier}, operation) do
++    identifier == operation
++  end
++
++  defp match_root_object(_, _), do: false
++
++  defp merge_extensions(schema_definition, declaration, schema_extensions) do
++    {directives, fields} =
++      Enum.reduce(schema_extensions, {declaration.directives, declaration.field_definitions}, fn
++        %{definition: definition}, {directives, fields} ->
++          {directives ++ definition.directives, fields ++ definition.field_definitions}
++      end)
++
++    declaration = %{declaration | directives: directives, field_definitions: fields}
++    {declaration, schema_definition}
++  end
++
++  defp mark_roots(schema_definition, field_definitions) do
++    root_mappings = extract_root_mappings(field_definitions)
++
++    type_definitions =
++      Enum.map(schema_definition.type_definitions, &maybe_mark_root(&1, root_mappings))
++
++    %{schema_definition | type_definitions: type_definitions}
++  end
++
+   # Generate an error for extraneous schema declarations
+   @spec error(declaration :: Blueprint.Schema.SchemaDeclaration.t()) :: Absinthe.Phase.Error.t()
+   defp error(declaration) do
+@@ -72,10 +174,10 @@ defmodule Absinthe.Phase.Schema.ApplyDeclaration do
+   end
+ 
+   # Extract the declared root type names
+-  @spec extract_root_mappings(declaration :: Blueprint.Schema.SchemaDeclaration.t()) ::
++  @spec extract_root_mappings(declaration :: [Blueprint.Schema.FieldDefinition.t()]) ::
+           root_mappings()
+-  defp extract_root_mappings(declaration) do
+-    for field_def <- declaration.field_definitions,
++  defp extract_root_mappings(field_definitions) do
++    for field_def <- field_definitions,
+         field_def.identifier in ~w(query mutation subscription)a,
+         into: %{} do
+       {field_def.identifier, field_def.type}
+diff --git a/lib/absinthe/phase/schema/compile.ex b/lib/absinthe/phase/schema/compile.ex
+index ece2db7..3e97327 100644
+--- a/lib/absinthe/phase/schema/compile.ex
++++ b/lib/absinthe/phase/schema/compile.ex
+@@ -64,6 +64,10 @@ defmodule Absinthe.Phase.Schema.Compile do
+           unquote(Macro.escape(prototype_schema))
+         end
+ 
++        def __absinthe_schema_description__() do
++          unquote(Macro.escape(schema_description(schema)))
++        end
++
+         unquote_splicing(metadata)
+       end
+ 
+@@ -72,6 +76,9 @@ defmodule Absinthe.Phase.Schema.Compile do
+     {:ok, blueprint}
+   end
+ 
++  defp schema_description(%{schema_declaration: %{description: description}}), do: description
++  defp schema_description(_), do: nil
++
+   def build_metadata(schema) do
+     for type <- schema.type_definitions do
+       quote do
+diff --git a/lib/absinthe/phase/schema/hydrate.ex b/lib/absinthe/phase/schema/hydrate.ex
+index 869486c..6bc2e07 100644
+--- a/lib/absinthe/phase/schema/hydrate.ex
++++ b/lib/absinthe/phase/schema/hydrate.ex
+@@ -16,6 +16,7 @@ defmodule Absinthe.Phase.Schema.Hydrate do
+     Blueprint.Schema.ObjectTypeDefinition,
+     Blueprint.Schema.ScalarTypeDefinition,
+     Blueprint.Schema.SchemaDefinition,
++    Blueprint.Schema.SchemaDeclaration,
+     Blueprint.Schema.UnionTypeDefinition
+   ]
+ 
+diff --git a/lib/absinthe/phase/schema/populate_persistent_term.ex b/lib/absinthe/phase/schema/populate_persistent_term.ex
+index 4def971..842c537 100644
+--- a/lib/absinthe/phase/schema/populate_persistent_term.ex
++++ b/lib/absinthe/phase/schema/populate_persistent_term.ex
+@@ -47,6 +47,7 @@ if Code.ensure_loaded?(:persistent_term) do
+         __absinthe_directives__: directive_list,
+         __absinthe_interface_implementors__: implementors,
+         __absinthe_prototype_schema__: prototype_schema,
++        __absinthe_schema_description__: schema_description(schema),
+         __absinthe_type__: types_map,
+         __absinthe_directive__: directives_map,
+         __absinthe_reference__: metadata
+@@ -67,6 +68,9 @@ if Code.ensure_loaded?(:persistent_term) do
+       )
+     end
+ 
++    defp schema_description(%{schema_declaration: %{description: description}}), do: description
++    defp schema_description(_), do: nil
++
+     def build_metadata(schema) do
+       for %{identifier: identifier} = type <- schema.type_definitions do
+         {identifier, type.__reference__}
+diff --git a/lib/absinthe/phase/schema/type_extension_imports.ex b/lib/absinthe/phase/schema/type_extension_imports.ex
+index b09fb2d..4d3f8c8 100644
+--- a/lib/absinthe/phase/schema/type_extension_imports.ex
++++ b/lib/absinthe/phase/schema/type_extension_imports.ex
+@@ -40,12 +40,18 @@ defmodule Absinthe.Phase.Schema.TypeExtensionImports do
+         rejections = Keyword.get(opts, :except, []) |> MapSet.new()
+ 
+         type_extensions =
+-          Enum.reject(other_def.type_extensions, &(&1.definition.identifier in rejections))
++          Enum.reject(other_def.type_extensions, fn
++            %{definition: %{identifier: identifier}} -> identifier in rejections
++            _ -> false
++          end)
+ 
+         type_extensions =
+           case Keyword.fetch(opts, :only) do
+             {:ok, selections} ->
+-              Enum.filter(type_extensions, &(&1.definition.identifier in selections))
++              Enum.filter(type_extensions, fn
++                %{definition: %{identifier: identifier}} -> identifier in selections
++                _ -> false
++              end)
+ 
+             _ ->
+               type_extensions
+diff --git a/lib/absinthe/schema/compiled.ex b/lib/absinthe/schema/compiled.ex
+index a6d7a8b..7e67310 100644
+--- a/lib/absinthe/schema/compiled.ex
++++ b/lib/absinthe/schema/compiled.ex
+@@ -30,4 +30,8 @@ defmodule Absinthe.Schema.Compiled do
+   def __absinthe_interface_implementors__(schema_mod) do
+     Module.concat([schema_mod, Compiled]).__absinthe_interface_implementors__
+   end
++
++  def __absinthe_schema_description__(schema_mod) do
++    Module.concat([schema_mod, Compiled]).__absinthe_schema_description__
++  end
+ end
+diff --git a/lib/absinthe/schema/notation.ex b/lib/absinthe/schema/notation.ex
+index 5c8c488..fbd57c5 100644
+--- a/lib/absinthe/schema/notation.ex
++++ b/lib/absinthe/schema/notation.ex
+@@ -155,6 +155,24 @@ defmodule Absinthe.Schema.Notation do
+     |> record_trigger!(List.wrap(mutations), attrs)
+   end
+ 
++  # SCHEMA DECLARATION
++
++  @placement {:schema, [toplevel: true, extend: true]}
++  @doc """
++  Declares the schema description, directives and root operation types.
++
++  ## Placement
++
++  #{Utils.placement_docs(@placement)}
++  """
++  defmacro schema(raw_attrs \\ [], do: block) do
++    attrs = expand_ast(raw_attrs, __CALLER__)
++
++    __CALLER__
++    |> recordable!(:schema, @placement[:schema])
++    |> record_schema!(attrs, block)
++  end
++
+   # OBJECT
+ 
+   @placement {:object, [toplevel: true, extend: true]}
+@@ -188,13 +206,30 @@ defmodule Absinthe.Schema.Notation do
+   @reserved_identifiers ~w(query mutation subscription)a
+   defmacro object(identifier, attrs \\ [], block)
+ 
+-  defmacro object(identifier, _attrs, _block) when identifier in @reserved_identifiers do
+-    raise Absinthe.Schema.Notation.Error,
+-          "Invalid schema notation: cannot create an `object` " <>
+-            "with reserved identifier `#{identifier}`"
++  defmacro object(identifier, attrs, block) when identifier in @reserved_identifiers do
++    case Module.get_attribute(__CALLER__.module, :absinthe_scope_stack) do
++      [:extend | _] ->
++        build_object(identifier, attrs, Keyword.fetch!(block, :do), __CALLER__)
++
++      _ ->
++        raise Absinthe.Schema.Notation.Error,
++              "Invalid schema notation: cannot create an `object` " <>
++                "with reserved identifier `#{identifier}`"
++    end
+   end
+ 
+   defmacro object(identifier, attrs, do: block) do
++    if identifier in @reserved_identifiers and
++         Module.get_attribute(__CALLER__.module, :absinthe_scope_stack) |> List.first() != :extend do
++      raise Absinthe.Schema.Notation.Error,
++            "Invalid schema notation: cannot create an `object` " <>
++              "with reserved identifier `#{identifier}`"
++    end
++
++    build_object(identifier, attrs, block, __CALLER__)
++  end
++
++  defp build_object(identifier, attrs, block, caller) do
+     block = block_from_directive_attrs(attrs, block)
+ 
+     {attrs, block} =
+@@ -212,7 +247,7 @@ defmodule Absinthe.Schema.Notation do
+           {attrs, block}
+       end
+ 
+-    __CALLER__
++    caller
+     |> recordable!(:object, @placement[:object])
+     |> record!(
+       Schema.ObjectTypeDefinition,
+@@ -281,6 +316,22 @@ defmodule Absinthe.Schema.Notation do
+     :scalar,
+     :union
+   ]
++  defmacro extend({:schema, meta, nil}, do: block) do
++    block = {:schema, meta, [[do: block]]}
++
++    __CALLER__
++    |> recordable!(:extend, @placement[:extend])
++    |> record_extend!([], block, [])
++  end
++
++  defmacro extend({:schema, meta, []}, do: block) do
++    block = {:schema, meta, [[do: block]]}
++
++    __CALLER__
++    |> recordable!(:extend, @placement[:extend])
++    |> record_extend!([], block, [])
++  end
++
+   defmacro extend({type, meta, [attr]}, attrs, do: block)
+            when type in @extendable_types and is_list(attrs) do
+     block = {type, meta, [attr] ++ [[do: block]]}
+@@ -477,7 +528,7 @@ defmodule Absinthe.Schema.Notation do
+   end
+ 
+   # FIELDS
+-  @placement {:field, [under: [:input_object, :interface, :object]]}
++  @placement {:field, [under: [:input_object, :interface, :object, :schema_declaration]]}
+   @doc """
+   Defines a GraphQL field
+ 
+@@ -933,7 +984,8 @@ defmodule Absinthe.Schema.Notation do
+                   :object,
+                   :scalar,
+                   :union,
+-                  :value
++                  :value,
++                  :schema_declaration
+                 ]
+               ]}
+ 
+@@ -1701,6 +1753,27 @@ defmodule Absinthe.Schema.Notation do
+     put_attr(env.module, {:desc, text})
+   end
+ 
++  @doc false
++  # Record a schema declaration
++  def record_schema!(env, raw_attrs, block) do
++    attrs =
++      raw_attrs
++      |> Keyword.update(:description, nil, &wrap_in_unquote/1)
++      |> Keyword.put(:module, env.module)
++      |> put_reference(env)
++
++    definition = struct!(Schema.SchemaDeclaration, attrs)
++    ref = put_attr(env.module, definition)
++
++    push_stack(env.module, :absinthe_scope_stack, :schema_declaration)
++
++    [
++      get_desc(ref),
++      block,
++      quote(do: unquote(__MODULE__).close_scope())
++    ]
++  end
++
+   @doc false
+   # Record a scalar
+   def record_scalar!(env, identifier, attrs, block_or_nil) do
+@@ -2259,6 +2332,10 @@ defmodule Absinthe.Schema.Notation do
+     end)
+   end
+ 
++  defp functions_for_type(%Schema.FieldDefinition{function_ref: nil} = type, _origin) do
++    {type, []}
++  end
++
+   defp functions_for_type(%Schema.FieldDefinition{} = type, origin) do
+     grab_functions(
+       origin,
+diff --git a/lib/absinthe/schema/notation/sdl.ex b/lib/absinthe/schema/notation/sdl.ex
+index 52f5615..9bc0270 100644
+--- a/lib/absinthe/schema/notation/sdl.ex
++++ b/lib/absinthe/schema/notation/sdl.ex
+@@ -65,6 +65,15 @@ defmodule Absinthe.Schema.Notation.SDL do
+     |> do_put_ref(ref, opts)
+   end
+ 
++  defp put_ref(%{field_definitions: fields, directives: directives} = node, ref, opts) do
++    %{
++      node
++      | field_definitions: Enum.map(fields, &put_ref(&1, ref, opts)),
++        directives: Enum.map(directives, &put_ref(&1, ref, opts))
++    }
++    |> do_put_ref(ref, opts)
++  end
++
+   defp put_ref(%{directives: directives} = node, ref, opts) do
+     %{node | directives: Enum.map(directives, &put_ref(&1, ref, opts))}
+     |> do_put_ref(ref, opts)
+diff --git a/lib/absinthe/schema/notation/sdl_render.ex b/lib/absinthe/schema/notation/sdl_render.ex
+index bacf1d2..ee933d4 100644
+--- a/lib/absinthe/schema/notation/sdl_render.ex
++++ b/lib/absinthe/schema/notation/sdl_render.ex
+@@ -44,7 +44,7 @@ defmodule Absinthe.Schema.Notation.SDL.Render do
+           query: Enum.find(type_definitions, &(&1.identifier == :query)),
+           mutation: Enum.find(type_definitions, &(&1.identifier == :mutation)),
+           subscription: Enum.find(type_definitions, &(&1.identifier == :subscription)),
+-          description: Enum.find(type_definitions, &(&1.identifier == :__schema)).description
++          description: nil
+         }
+ 
+     directive_definitions =
+diff --git a/lib/absinthe/schema/persistent_term.ex b/lib/absinthe/schema/persistent_term.ex
+index 528d697..ccd0911 100644
+--- a/lib/absinthe/schema/persistent_term.ex
++++ b/lib/absinthe/schema/persistent_term.ex
+@@ -89,6 +89,12 @@ if Code.ensure_loaded?(:persistent_term) do
+       |> Map.fetch!(:__absinthe_interface_implementors__)
+     end
+ 
++    def __absinthe_schema_description__(schema_mod) do
++      schema_mod
++      |> get()
++      |> Map.get(:__absinthe_schema_description__)
++    end
++
+     @dialyzer {:nowarn_function, [get: 1]}
+     defp get(schema) do
+       :persistent_term.get({__MODULE__, schema})
+@@ -108,6 +114,7 @@ else
+     def __absinthe_types__(_, _), do: raise(@error)
+     def __absinthe_directives__(_), do: raise(@error)
+     def __absinthe_interface_implementors__(_), do: raise(@error)
++    def __absinthe_schema_description__(_), do: raise(@error)
+     def __absinthe_prototype_schema__(), do: raise(@error)
+   end
+ end
+diff --git a/lib/absinthe/schema/provider.ex b/lib/absinthe/schema/provider.ex
+index b7ef2d5..b7b11e0 100644
+--- a/lib/absinthe/schema/provider.ex
++++ b/lib/absinthe/schema/provider.ex
+@@ -25,4 +25,6 @@ defmodule Absinthe.Schema.Provider do
+   @callback __absinthe_directives__(schema_identifier) :: Absinthe.Type.Directive.t()
+ 
+   @callback __absinthe_interface_implementors__(schema_identifier) :: term
++
++  @callback __absinthe_schema_description__(schema_identifier) :: String.t() | nil
+ end
+diff --git a/lib/absinthe/type/built_ins/introspection.ex b/lib/absinthe/type/built_ins/introspection.ex
+index 2ff90d1..14c9c31 100644
+--- a/lib/absinthe/type/built_ins/introspection.ex
++++ b/lib/absinthe/type/built_ins/introspection.ex
+@@ -8,7 +8,7 @@ defmodule Absinthe.Type.BuiltIns.Introspection do
+ 
+     field :description, :string do
+       resolve(fn _, %{schema: schema} ->
+-        {:ok, Absinthe.Schema.lookup_type(schema, :__schema).description}
++        {:ok, schema.__absinthe_schema_provider__().__absinthe_schema_description__(schema)}
+       end)
+     end
+ 
