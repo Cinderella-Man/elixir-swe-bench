@@ -795,9 +795,10 @@
   };
   const countText = cases => fmt(Math.round(cases * 10) / 10);
   // Each line has its own colour and its own dashes. Eight colours cannot all be told from each other at a glance,
-  // so the dashes are dealt in fours: the colours that are near each other (blue and violet, aqua and green, orange
-  // and red) never share a stroke. Colour and stroke follow the series, in the order the series were first run, so
-  // neither changes when scores do or when a series is added. A ninth series and later are grey.
+  // so the dashes are dealt in fours: the colours that are near each other (aqua and green; orange, amber, pink and
+  // red) never share a stroke, and the green comes last, so up to seven lines never show two greens. Colour and
+  // stroke follow the series, in the order the series were first run, so neither changes when scores do or when a
+  // series is added. A ninth series and later are grey.
   const DASHES = ["", "7 4", "2 4", "11 4 2 4"], LINE_HUES = 8;
   const lineStyles = (() => {
     const first = r => r.runs.map(run => run.created_at).sort()[0];
