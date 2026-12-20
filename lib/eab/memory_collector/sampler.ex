@@ -53,14 +53,22 @@ defmodule Eab.MemoryCollector do
     {:ok, host} = :inet.gethostname()
     args = server_args(state.proc, state.pid)
 
-    Map.merge(state.expected, %{
-      "host" => to_string(host),
-      "service" => Path.basename(state.group),
-      "kv_cache" => engine["kv"] || kv_cache(args),
-      "server_args" => args,
-      "weight_files" => Eab.MemoryCollector.Weights.read(get(state, "/props")["model_path"]),
-      "cpu" => cpu(state.proc)
-    })
+    identity =
+      Map.merge(state.expected, %{
+        "host" => to_string(host),
+        "service" => Path.basename(state.group),
+        "kv_cache" => engine["kv"] || kv_cache(args),
+        "server_args" => args,
+        "weight_files" => Eab.MemoryCollector.Weights.read(get(state, "/props")["model_path"]),
+        "cpu" => cpu(state.proc)
+      })
+
+    # Only a server started with a settings file gets the field, so other identities stay as
+    # they were.
+    case server_config(state.proc, state.pid, args) do
+      nil -> identity
+      config -> Map.put(identity, "server_config", config)
+    end
   end
 
   @doc """
@@ -140,6 +148,112 @@ defmodule Eab.MemoryCollector do
       [flag, _] when flag in @secret_flags -> redact(rest, [flag <> "=[redacted]" | acc])
       _ -> redact(rest, [arg | acc])
     end
+  end
+
+  # Project Maya, vLLM and llama-swap read their settings from a file the command line names.
+  # llama.cpp's `-c` is its context size, so short flags are not taken.
+  @config_flags ~w(--config --config-file)
+  # The ready line that carries the identity must stay well inside the 64 KiB the benchmark
+  # reads in one line.
+  @config_limit 16_384
+
+  @doc """
+  The settings file the server's command line names with `--config`, read as the server sees
+  it and with secrets replaced: `%{"file" => name, "content" => text}`. When it cannot be read
+  or is too large to carry, an `"error"` takes the content's place. Nil without such a flag.
+  """
+  def server_config(proc, pid, args) when is_list(args) do
+    case flag(args, @config_flags) do
+      path when is_binary(path) and path != "" ->
+        file = Path.basename(path)
+
+        case read_config(proc, pid, path) do
+          {:ok, text} ->
+            text = text |> String.replace_invalid() |> redact_config()
+
+            if byte_size(JSON.encode!(text)) <= @config_limit,
+              do: %{"file" => file, "content" => text},
+              else: %{"file" => file, "error" => "too large"}
+
+          {:error, :too_large} ->
+            %{"file" => file, "error" => "too large"}
+
+          {:error, _} ->
+            %{"file" => file, "error" => "unreadable"}
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  def server_config(_proc, _pid, _args), do: nil
+
+  # Through procfs a path resolves in the server's own root and working folder, so a server in
+  # a container or with a private folder is read as it sees its files. A collector that may
+  # not look there reads an absolute path on the host itself.
+  defp read_config(proc, pid, path) do
+    absolute = Path.type(path) == :absolute
+    seen = Path.join([proc, to_string(pid), if(absolute, do: "root", else: "cwd"), path])
+
+    case read_small(seen) do
+      {:error, reason} when absolute and reason in [:eacces, :eperm] -> read_small(path)
+      result -> result
+    end
+  end
+
+  defp read_small(path) do
+    case File.stat(path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size <= @config_limit -> File.read(path)
+      {:ok, %File.Stat{type: :regular}} -> {:error, :too_large}
+      {:ok, _} -> {:error, :not_a_file}
+      error -> error
+    end
+  end
+
+  @secret_words ~w(password passwd secret credential apikey api_key accesskey access_key privatekey private_key)
+  # Tokenizer settings name tokens that are no secret.
+  @special_tokens ~w(bos_token eos_token pad_token unk_token sep_token cls_token mask_token)
+  # A quoted key and its value, as JSON and TOML write them. An object or a list is no value
+  # here, so the keys inside it are read on their own.
+  @quoted_pair ~r/("([^"\\\n]*)"[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|[^\s,{}\[\]]+)/
+  # A bare key and the rest of its line, as YAML, TOML, INI and environment files write them.
+  @bare_pair ~r/^([ \t]*(?:export[ \t]+)?'?([A-Za-z0-9_.-]+)'?[ \t]*[:=][ \t]*)(\S.*?)[ \t]*$/m
+  # A secret command-line flag written inside the file, as in a list of arguments.
+  @flag_value ~r/((?<![\w-])(?:--api-key-file|--api-key|--ssl-key-file|--hf-token|-hft))(["']?(?:[ \t]*[=,][ \t]*|[ \t]+)["']?)(?!\[redacted\])[^\s"',\]]+/
+
+  @doc """
+  A settings file's text with secret values replaced: those of keys such as `api_key`,
+  `password` or `hf_token`, written as JSON, YAML, TOML, INI or an environment file, and those
+  of the secret command-line flags. Everything else stays as it was, and replacing twice
+  changes nothing more.
+  """
+  def redact_config(text) when is_binary(text) do
+    text =
+      Regex.replace(@quoted_pair, text, fn whole, prefix, key, value ->
+        if secret?(key, value), do: prefix <> ~s("[redacted]"), else: whole
+      end)
+
+    text =
+      Regex.replace(@bare_pair, text, fn whole, prefix, key, value ->
+        if secret?(key, value), do: prefix <> "[redacted]", else: whole
+      end)
+
+    Regex.replace(@flag_value, text, "\\1\\2[redacted]")
+  end
+
+  # A secret is text: a switch such as `add_bos_token: true`, a number or null is none.
+  defp secret?(key, value),
+    do:
+      secret_key?(key) and
+        not Regex.match?(~r/^(?:true|false|null|none|-?\d+(?:\.\d+)?)$/i, value)
+
+  defp secret_key?(name) do
+    key = name |> String.downcase() |> String.replace(["-", "."], "_")
+
+    key not in @special_tokens and
+      (String.contains?(key, @secret_words) or key in ~w(token key auth authorization bearer) or
+         String.ends_with?(key, ~w(_token _auth _authorization)))
   end
 
   # llama.cpp's KV cache types; unset ones are its f16 default. Only a command line that

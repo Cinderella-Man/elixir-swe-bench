@@ -4,7 +4,9 @@ defmodule Eab.RunLogs do
   controller's data folder into `verification/runs/run-<id>/`:
 
       manifest.json                        every file below with its size and SHA-256
-      run-summary.json                     what was run: release, case files, harness, model, settings
+      run-summary.json                     what was run: release, case files, harness, model, settings,
+                                           and the model server's build and command line
+      server/<settings file>               the settings file that command line names, if any
       calls.json                           prompt and output tokens of every model call
       claude-code-hooks.jsonl              a Claude Code run's hook decisions
       <case>/grade-summary.json            the outcome and the attempt's totals
@@ -17,7 +19,10 @@ defmodule Eab.RunLogs do
 
   The repository is public, so three things are replaced wherever they occur: the Claude
   account's organization ID, its email address and the names of the machine that served the
-  model. Nothing else is changed. The controller's copies of every request and response are
+  model. Nothing else in the logs is changed. The model server's command line and settings
+  file, which the memory collector read on the model host, keep absolute paths by their last
+  part only, as the rest names that host's folders, and their secrets stay replaced. The
+  controller's copies of every request and response are
   left out: they repeat the conversation the event stream holds and are far larger. So are
   each call's timing and the run's own record, which names machines.
 
@@ -134,9 +139,11 @@ defmodule Eab.RunLogs do
       secrets = secrets(run, source)
       put = fn relative, body -> put!(stage, relative, body, secrets) end
       hooks = Path.join(source, "claude-code-hooks.jsonl")
+      {servers, settings} = model_servers(run)
 
       entries =
-        [put.("run-summary.json", json(run_summary(run)))] ++
+        [put.("run-summary.json", json(run_summary(run, servers)))] ++
+          for({relative, body} <- settings, do: put.(relative, body)) ++
           if(File.regular?(hooks),
             do: [put.("claude-code-hooks.jsonl", File.read!(hooks))],
             else: []
@@ -250,10 +257,19 @@ defmodule Eab.RunLogs do
   end
 
   # What was run, without the run record's machine names, memory samples and server metadata.
-  defp run_summary(run) do
+  defp run_summary(run, servers) do
     model = run["model"] || %{}
     identity = if is_map(model["identity"]), do: model["identity"], else: %{}
     artifact = identity["artifact"]
+
+    summary_model = %{
+      "backend" => model["backend"],
+      "api_model" => model["model"],
+      "context_tokens" => model["context"],
+      "identity" =>
+        Map.put(identity, "artifact", if(is_binary(artifact), do: Path.basename(artifact))),
+      "source" => model["source"]
+    }
 
     %{
       "format" => @format,
@@ -264,14 +280,8 @@ defmodule Eab.RunLogs do
       "release_id" => run["release_id"],
       "code_versions" => run["code_versions"],
       "harness" => run["harness"],
-      "model" => %{
-        "backend" => model["backend"],
-        "api_model" => model["model"],
-        "context_tokens" => model["context"],
-        "identity" =>
-          Map.put(identity, "artifact", if(is_binary(artifact), do: Path.basename(artifact))),
-        "source" => model["source"]
-      },
+      "model" =>
+        if(servers == [], do: summary_model, else: Map.put(summary_model, "servers", servers)),
       "settings" => run["settings"],
       "parallel_attempts" => run["parallel_attempts"] || 1,
       "selection" => run["selection"],
@@ -297,6 +307,67 @@ defmodule Eab.RunLogs do
     }
 
   defp archived_attempts(_run), do: %{}
+
+  # The model server as the memory collector saw it on its host, each distinct setup once: its
+  # build, its command line and the settings file that names, and that file's text to save
+  # under `server/`. A run made with an older collector has no settings file; one without
+  # memory collection, such as a Claude Code run, has no server at all.
+  defp model_servers(run) do
+    sessions =
+      case get_in(run, ["memory", "sessions"]) do
+        sessions when is_list(sessions) -> sessions
+        _ -> []
+      end
+
+    setups =
+      for %{"identity" => %{"server_args" => [_ | _] = args} = identity} <- sessions,
+          Enum.all?(args, &is_binary/1),
+          uniq: true do
+        config = identity["server_config"]
+        {identity["backend_version"], Enum.map(args, &public_paths/1), is_map(config) && config}
+      end
+
+    saved = Enum.count(setups, fn {_, _, config} -> config && is_binary(config["content"]) end)
+
+    {servers, files} =
+      setups
+      |> Enum.with_index(1)
+      |> Enum.map(fn {{build, command, config}, n} ->
+        server = %{"build" => build, "command" => command}
+
+        case config do
+          %{"content" => content} when is_binary(content) ->
+            name = settings_name(config["file"])
+            relative = "server/" <> if(saved > 1, do: "#{n}-#{name}", else: name)
+            text = content |> Eab.MemoryCollector.redact_config() |> public_paths()
+
+            {Map.put(server, "config", %{"name" => name, "saved_as" => relative}),
+             [{relative, text}]}
+
+          %{"error" => error} ->
+            {Map.put(server, "config", %{
+               "name" => settings_name(config["file"]),
+               "not_saved" => error
+             }), []}
+
+          _ ->
+            {server, []}
+        end
+      end)
+      |> Enum.unzip()
+
+    {servers, List.flatten(files)}
+  end
+
+  defp settings_name(file) do
+    name = if is_binary(file), do: Path.basename(file), else: ""
+    if Regex.match?(~r/^[\w@+-][\w.@+-]{0,99}$/, name), do: name, else: "settings"
+  end
+
+  # An absolute path names the model host's folders, so only its last part is kept. A URL's
+  # path follows its host and is left alone.
+  defp public_paths(text),
+    do: Regex.replace(~r{(?<![\w.:/~-])/(?:[\w.@+-]+/)+([\w.@+-]+)}, text, "…/\\1")
 
   # One line per case keeps a run's thousands of calls readable and its diffs small.
   defp calls_json(run) do

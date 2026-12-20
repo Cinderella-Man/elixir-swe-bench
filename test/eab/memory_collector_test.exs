@@ -367,6 +367,95 @@ defmodule Eab.MemoryCollectorTest do
     assert Collector.server_args(ctx.proc, 11) == nil
   end
 
+  test "records the settings file a server's command line names, as the server sees it, without secrets",
+       ctx do
+    settings = """
+    {
+      "engine": "ds4",
+      "routing": "fast",
+      "model_path": "/srv/lab/hot/DeepSeek/IQ2_XXS/maya-ds4",
+      "api_key": "sk-secret-1",
+      "upstream": {"hf_token": "hf_secret2", "max_tokens": 8192, "add_bos_token": true},
+      "bos_token": "<s>",
+      "args": ["--api-key", "secret3", "--hf-token=secret4"]
+    }
+    """
+
+    # Read through procfs, so the file is the one in the server's own root.
+    root = Path.join([ctx.proc, "10", "root", "run/maya-fast"])
+    File.mkdir_p!(root)
+    File.write!(Path.join(root, "maya.json"), settings)
+
+    args =
+      ["/srv/lab/maya/.venv/bin/python", "/srv/lab/maya/serve/server.py", "--engine", "maya"] ++
+        ["--config", "/run/maya-fast/maya.json", "--port", "8414"]
+
+    cmdline = Path.join([ctx.proc, "10", "cmdline"])
+    File.write!(cmdline, Enum.join(args, <<0>>) <> <<0>>)
+
+    assert %{"file" => "maya.json", "content" => content} =
+             Collector.identity(Collector.open(ctx.request, ctx.opts))["server_config"]
+
+    for secret <- ~w(sk-secret-1 hf_secret2 secret3 secret4), do: refute(content =~ secret)
+    assert content =~ ~s("api_key": "[redacted]") and content =~ ~s("hf_token": "[redacted]")
+    assert content =~ ~s("--api-key", "[redacted]") and content =~ "--hf-token=[redacted]"
+
+    # Settings that are no secret stay as they were.
+    for kept <-
+          [~s("routing": "fast"), ~s("max_tokens": 8192), ~s("add_bos_token": true)] ++
+            [~s("bos_token": "<s>"), "/srv/lab/hot/DeepSeek/IQ2_XXS/maya-ds4"],
+        do: assert(content =~ kept)
+
+    assert Collector.redact_config(content) == content
+
+    # A relative path is read from the server's working folder.
+    File.mkdir_p!(Path.join([ctx.proc, "10", "cwd"]))
+    File.write!(Path.join([ctx.proc, "10", "cwd", "s.yaml"]), "routing: fast\napi_key: abc\n")
+
+    assert Collector.server_config(ctx.proc, 10, ["vllm", "--config=s.yaml"]) ==
+             %{"file" => "s.yaml", "content" => "routing: fast\napi_key: [redacted]\n"}
+
+    assert Collector.server_config(ctx.proc, 10, ["maya", "--config", "/run/gone.json"]) ==
+             %{"file" => "gone.json", "error" => "unreadable"}
+
+    File.write!(Path.join([ctx.proc, "10", "cwd", "big.json"]), String.duplicate("x", 20_000))
+
+    assert Collector.server_config(ctx.proc, 10, ["maya", "--config", "big.json"]) ==
+             %{"file" => "big.json", "error" => "too large"}
+
+    # Without a settings file the identity has no such field; `-c` is llama.cpp's context size.
+    File.write!(cmdline, Enum.join(["llama-server", "-c", "8192"], <<0>>) <> <<0>>)
+
+    refute Map.has_key?(
+             Collector.identity(Collector.open(ctx.request, ctx.opts)),
+             "server_config"
+           )
+  end
+
+  test "settings in YAML, TOML, INI and environment files lose only their secrets" do
+    text = """
+    export HF_TOKEN=hf_abc
+    OPENAI_API_KEY = "sk-abc"
+    [server]
+    password = 'p@ss'
+    "secret_key" = "s3"
+    tokenizer: fast
+    max_tokens: 4096
+    auth: none
+    """
+
+    assert Collector.redact_config(text) == """
+           export HF_TOKEN=[redacted]
+           OPENAI_API_KEY = [redacted]
+           [server]
+           password = [redacted]
+           "secret_key" = "[redacted]"
+           tokenizer: fast
+           max_tokens: 4096
+           auth: none
+           """
+  end
+
   test "counts the GGUF files a Strata pack lists, except a drafter-only file", ctx do
     weights = Path.join(ctx.proc, "weights")
     pack = Path.join(weights, "pack")

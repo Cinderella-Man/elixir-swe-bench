@@ -207,6 +207,74 @@ defmodule Eab.RunLogsTest do
     assert saved["replacements"] == 4
   end
 
+  test "the model server's command line and settings file are kept, without host paths or secrets",
+       %{id: id, root: root} do
+    identity = %{
+      "host" => "rigBIGIRON",
+      "service" => "llm@fixture.service",
+      "backend_version" => "Project Maya 1.2.19",
+      "server_args" =>
+        ["/srv/models/maya/.venv/bin/python", "/srv/models/maya/serve/server.py"] ++
+          ["--config", "/run/llm@fixture/maya.json", "--host", "127.0.0.1", "--port", "8460"],
+      "server_config" => %{
+        "file" => "maya.json",
+        # Written as an older collector might have left it: the secret is replaced here too.
+        "content" =>
+          ~s({"routing": "fast", "model_path": "/srv/models/hot/Fixture/maya-ds4", ) <>
+            ~s("api_key": "sk-1", "upstream": "http://rigbigiron:8460/v1"}\n)
+      }
+    }
+
+    save = fn sessions ->
+      run = put_in(pi_run(id), ["memory", "sessions"], sessions)
+      saved = RunLogs.save!(run, root: root)
+      about = Jason.decode!(File.read!(Path.join(saved["path"], "run-summary.json")))
+      {saved["path"], about["model"]["servers"]}
+    end
+
+    # A resumed run's sessions of one server count once.
+    {folder, servers} = save.([%{"identity" => identity}, %{"identity" => identity}])
+
+    assert servers == [
+             %{
+               "build" => "Project Maya 1.2.19",
+               "command" =>
+                 ["…/python", "…/server.py", "--config", "…/maya.json"] ++
+                   ["--host", "127.0.0.1", "--port", "8460"],
+               "config" => %{"name" => "maya.json", "saved_as" => "server/maya.json"}
+             }
+           ]
+
+    assert File.read!(Path.join(folder, "server/maya.json")) ==
+             ~s({"routing": "fast", "model_path": "…/maya-ds4", "api_key": "[redacted]", ) <>
+               ~s("upstream": "http://[redacted host]:8460/v1"}\n)
+
+    assert "server/maya.json" in files(folder) and RunLogs.check(id, root: root) == :ok
+    summary = File.read!(Path.join(folder, "run-summary.json"))
+    for name <- ~w(/srv/ sk-1 llm@fixture rigbigiron), do: refute(summary =~ name)
+
+    # Two settings files are told apart by number; one the collector could not read is named.
+    other = put_in(identity, ["server_config", "content"], ~s({"routing": "exact"}\n))
+
+    unread =
+      put_in(identity, ["server_config"], %{"file" => "maya.json", "error" => "unreadable"})
+
+    {folder, servers} =
+      save.([%{"identity" => identity}, %{"identity" => other}, %{"identity" => unread}])
+
+    assert Enum.map(servers, & &1["config"]) == [
+             %{"name" => "maya.json", "saved_as" => "server/1-maya.json"},
+             %{"name" => "maya.json", "saved_as" => "server/2-maya.json"},
+             %{"name" => "maya.json", "not_saved" => "unreadable"}
+           ]
+
+    assert File.read!(Path.join(folder, "server/2-maya.json")) == ~s({"routing": "exact"}\n)
+    refute File.exists?(Path.join(folder, "server/maya.json"))
+
+    # A run without the collector's command line, such as a Claude Code run, names no server.
+    assert {_, nil} = save.([])
+  end
+
   test "attempts a resume set aside are listed in the summary, without machine names", %{
     id: id,
     root: root
