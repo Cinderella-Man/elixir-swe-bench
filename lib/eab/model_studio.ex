@@ -23,7 +23,7 @@ defmodule Eab.ModelStudio do
          true <- "function-calling" in (row["features"] || []),
          %{"context_window" => context} when is_integer(context) and context > 0 <-
            row["model_info"] do
-      verify_rates!(row["prices"], input, output)
+      verify_rates!(row["prices"], id, input, output)
       {ceiling_in, ceiling_out} = Catalog.ceilings(site, id)
       singapore = site == "international"
       label = if singapore, do: "Singapore", else: Workspace.label(site)
@@ -64,11 +64,13 @@ defmodule Eab.ModelStudio do
   # The API and its documentation use different names for the same unit.
   @million_token_units ["per million tokens", "Per 1M tokens"]
 
-  defp verify_rates!(tiers, input, output) do
+  defp verify_rates!(tiers, id, input, output) do
     unless is_list(tiers) and tiers != [], do: reject_prices!("missing price tiers")
 
     Enum.each(tiers, fn
       %{"prices" => prices} when is_list(prices) ->
+        prices = normalize_prices(id, prices)
+
         unless Enum.any?(prices, &match?(%{"type" => "input_token"}, &1)) and
                  Enum.any?(prices, &match?(%{"type" => "output_token"}, &1)),
                do: reject_prices!("missing input or output rate")
@@ -80,6 +82,24 @@ defmodule Eab.ModelStudio do
     end)
   end
 
+  # Omni Flash quotes all three text rates under distinct names. Never
+  # combine an Omni rate with a different schedule to complete a tier.
+  @omni_rates %{
+    "omni_input_token" => "input_token",
+    "omni_output_token" => "output_token",
+    "omni_input_token_cache" => "input_token_cache"
+  }
+
+  defp normalize_prices("qwen3.8-omni-flash", prices) do
+    if Enum.all?(prices, &match?(%{"type" => t} when is_map_key(@omni_rates, t), &1)) do
+      Enum.map(prices, fn row -> %{row | "type" => @omni_rates[row["type"]]} end)
+    else
+      prices
+    end
+  end
+
+  defp normalize_prices(_, prices), do: prices
+
   defp verify_rate!(%{"type" => type, "price_unit" => unit, "price" => price}, input, output)
        when unit in @million_token_units do
     limit =
@@ -89,10 +109,11 @@ defmodule Eab.ModelStudio do
         # Cache hits replace regular input billing. We reserve the full input rate.
         "input_token_cache" -> input
         "input_token_cache_read" -> input
-        # Explicit cache creation is advertised even when it isn't requested.
-        # payload/3 rejects the cache_control markers that activate this fee.
+        # Both explicit cache lifetimes are advertised even without a write.
+        # payload/3 drops top-level options and rejects embedded breakpoints.
         "input_token_cache_creation_5m" -> :disabled
-        _ -> reject_prices!("unrecognized billing category")
+        "input_token_cache_creation_1h" -> :disabled
+        _ -> reject_category!(type)
       end
 
     unless within_price?(price, limit),
@@ -100,6 +121,13 @@ defmodule Eab.ModelStudio do
   end
 
   defp verify_rate!(_, _, _), do: reject_prices!("invalid price or unsupported unit")
+
+  defp reject_category!(type) do
+    # Show provider field names for diagnosis without echoing arbitrary response data.
+    if is_binary(type) and Regex.match?(~r/\A[a-z][a-z0-9_]{0,63}\z/, type),
+      do: reject_prices!("unrecognized billing category #{type}"),
+      else: reject_prices!("unrecognized billing category")
+  end
 
   defp reject_prices!(reason),
     do: raise("Model Studio prices rejected (#{reason}). Generation blocked.")
@@ -208,8 +236,12 @@ defmodule Eab.ModelStudio do
 
   defp cache_control?(list) when is_list(list), do: Enum.any?(list, &cache_control?/1)
 
-  defp cache_control?(map) when is_map(map),
-    do: Map.has_key?(map, "cache_control") or Enum.any?(map, fn {_, v} -> cache_control?(v) end)
+  defp cache_control?(map) when is_map(map) do
+    Enum.any?(map, fn {key, value} ->
+      key in ~w(cache_control prompt_cache_breakpoint prompt_cache_options) or
+        cache_control?(value)
+    end)
+  end
 
   defp cache_control?(_), do: false
 

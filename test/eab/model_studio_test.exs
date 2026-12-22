@@ -81,20 +81,23 @@ defmodule Eab.ModelStudioTest do
     Pi.state(endpoint, @key, Model.settings(endpoint), prefix, fn _ -> :ok end, false)
   end
 
-  # Frankfurt Global returns these five prices together for Qwen3.8 Flash.
-  defp flash_prices do
-    for {type, price} <- [
-          {"input_token", "0.113"},
-          {"output_token", "0.382"},
-          {"input_token_cache", "0.014"},
-          {"input_token_cache_creation_5m", "0.177"},
-          {"input_token_cache_read", "0.014"}
-        ] do
+  defp prices(entries) do
+    for {type, price} <- entries do
       %{"type" => type, "price" => price, "price_unit" => "Per 1M tokens"}
     end
   end
 
-  defp quote_flash(tiers, post) do
+  defp flash_prices do
+    prices([
+      {"input_token", "0.113"},
+      {"output_token", "0.382"},
+      {"input_token_cache", "0.014"},
+      {"input_token_cache_creation_5m", "0.177"},
+      {"input_token_cache_read", "0.014"}
+    ])
+  end
+
+  defp quote_global(tiers, post) do
     mock(post, "0.382", "global", "0.113")
     transport = Application.fetch_env!(:eab, :http_request)
 
@@ -111,11 +114,95 @@ defmodule Eab.ModelStudioTest do
     end)
   end
 
+  test "Frankfurt Qwen4 Max accepts its six price rows and rechecks them before generation" do
+    rates =
+      prices([
+        {"input_token", "1.413"},
+        {"output_token", "4.24"},
+        {"input_token_cache", "0.071"},
+        {"input_token_cache_creation_5m", "1.767"},
+        {"input_token_cache_creation_1h", "2.827"},
+        {"input_token_cache_read", "0.071"}
+      ])
+
+    reject = fn _ -> flunk("unexpected generation") end
+    quote_global([rates], reject)
+    endpoint = ModelStudio.discover(@model, @key, "global", @fr_host)
+    assert ModelStudio.maximum(endpoint) == 4_240_000_000
+    assert :ok = ModelStudio.unchanged!(endpoint, @key)
+
+    for {invalid, reason} <- [
+          {put_in(rates, [Access.at(4), "price"], "0"), ~r/invalid or increased/},
+          {put_in(rates, [Access.at(4), "type"], "input_token_cache_creation_2h"),
+           ~r/unrecognized billing category input_token_cache_creation_2h/},
+          {put_in(rates, [Access.at(4), "type"], "arbitrary text"),
+           ~r/unrecognized billing category\)/},
+          {put_in(rates, [Access.at(5), "price"], "1.4131"), ~r/invalid or increased/}
+        ] do
+      quote_global([invalid], reject)
+
+      assert_raise RuntimeError, reason, fn ->
+        ModelStudio.unchanged!(endpoint, @key)
+      end
+    end
+  end
+
+  test "Qwen4 requests cannot opt into automatic or manual explicit cache writes" do
+    mock(fn _ -> flunk("generation") end, "4.24", "global")
+    endpoint = ModelStudio.discover(@model, @key, "global", @fr_host)
+    settings = Model.settings(endpoint)
+    opts = %{"mode" => "implicit", "ttl" => "1h"}
+    body = Map.put(@body, "prompt_cache_options", opts)
+    refute Map.has_key?(ModelStudio.payload(body, endpoint, settings), "prompt_cache_options")
+
+    block = %{
+      "type" => "text",
+      "text" => "hello",
+      "prompt_cache_breakpoint" => %{"mode" => "explicit"}
+    }
+
+    marked = put_in(body, ["messages", Access.at(0), "content"], [block])
+
+    assert_raise RuntimeError, ~r/only text/, fn ->
+      ModelStudio.payload(marked, endpoint, settings)
+    end
+  end
+
+  test "only Omni Flash may quote its input and output as Omni tokens" do
+    rates =
+      prices([
+        {"omni_input_token", "0.113"},
+        {"omni_output_token", "0.382"},
+        {"omni_input_token_cache", "0.014"}
+      ])
+
+    reject = fn _ -> flunk("unexpected generation") end
+    quote_global([rates], reject)
+    endpoint = ModelStudio.discover("qwen3.8-omni-flash", @key, "global", @fr_host)
+    assert ModelStudio.maximum(endpoint) == 382_000_000
+
+    assert_raise RuntimeError, ~r/prices rejected/, fn ->
+      ModelStudio.discover("qwen3.8-flash", @key, "global", @fr_host)
+    end
+
+    for invalid <- [
+          put_in(rates, [Access.at(1), "type"], "output_token"),
+          put_in(rates, [Access.at(1), "price"], "0.383"),
+          put_in(rates, [Access.at(2), "price"], "0.114")
+        ] do
+      quote_global([invalid], reject)
+
+      assert_raise RuntimeError, ~r/prices rejected/, fn ->
+        ModelStudio.unchanged!(endpoint, @key)
+      end
+    end
+  end
+
   test "Frankfurt Flash accepts the live cache price table and counts cached input at full price",
        %{prefix: prefix} do
     Budget.initialize!(5000, @future)
 
-    quote_flash([flash_prices()], fn opts ->
+    quote_global([flash_prices()], fn opts ->
       refute Jason.encode!(opts[:json]) =~ "cache_control"
       assert Budget.status().held == "$0.47"
       {:ok, %{status: 200, body: String.replace(stream(true), @model, "qwen3.8-flash")}}
@@ -149,7 +236,7 @@ defmodule Eab.ModelStudioTest do
           put_in(prices, [Access.at(3), "price"], nil),
           put_in(prices, [Access.at(4), "price_unit"], "per hour")
         ] do
-      quote_flash([prices, invalid], reject)
+      quote_global([prices, invalid], reject)
       {_, blocked} = PiGateway.request(@frame, state)
       assert blocked.error =~ "prices"
       assert Budget.status().remaining == "$50.00"
