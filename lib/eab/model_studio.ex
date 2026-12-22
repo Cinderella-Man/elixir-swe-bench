@@ -61,30 +61,48 @@ defmodule Eab.ModelStudio do
     end
   end
 
-  # Do not silently adopt new prices or unrecognized billing dimensions.
+  # The API and its documentation use different names for the same unit.
+  @million_token_units ["per million tokens", "Per 1M tokens"]
+
   defp verify_rates!(tiers, input, output) do
-    valid =
-      is_list(tiers) and tiers != [] and
-        Enum.all?(tiers, fn tier ->
-          prices = tier["prices"]
+    unless is_list(tiers) and tiers != [], do: reject_prices!("missing price tiers")
 
-          is_list(prices) and Enum.any?(prices, &(&1["type"] == "input_token")) and
-            Enum.any?(prices, &(&1["type"] == "output_token")) and
-            Enum.all?(prices, fn price ->
-              limit =
-                case price["type"] do
-                  "input_token" -> input
-                  "output_token" -> output
-                  _ -> nil
-                end
+    Enum.each(tiers, fn
+      %{"prices" => prices} when is_list(prices) ->
+        unless Enum.any?(prices, &match?(%{"type" => "input_token"}, &1)) and
+                 Enum.any?(prices, &match?(%{"type" => "output_token"}, &1)),
+               do: reject_prices!("missing input or output rate")
 
-              is_integer(limit) and price["price_unit"] == "per million tokens" and
-                within_price?(price["price"], limit)
-            end)
-        end)
+        Enum.each(prices, &verify_rate!(&1, input, output))
 
-    unless valid, do: raise("Unrecognized or increased Model Studio prices. Generation blocked.")
+      _ ->
+        reject_prices!("invalid price tier")
+    end)
   end
+
+  defp verify_rate!(%{"type" => type, "price_unit" => unit, "price" => price}, input, output)
+       when unit in @million_token_units do
+    limit =
+      case type do
+        "input_token" -> input
+        "output_token" -> output
+        # Cache hits replace regular input billing. We reserve the full input rate.
+        "input_token_cache" -> input
+        "input_token_cache_read" -> input
+        # Explicit cache creation is advertised even when it isn't requested.
+        # payload/3 rejects the cache_control markers that activate this fee.
+        "input_token_cache_creation_5m" -> :disabled
+        _ -> reject_prices!("unrecognized billing category")
+      end
+
+    unless within_price?(price, limit),
+      do: reject_prices!("invalid or increased #{type} rate")
+  end
+
+  defp verify_rate!(_, _, _), do: reject_prices!("invalid price or unsupported unit")
+
+  defp reject_prices!(reason),
+    do: raise("Model Studio prices rejected (#{reason}). Generation blocked.")
 
   # Compare decimal strings without rounding a higher quote down.
   defp within_price?(value, limit) when is_binary(value) do
@@ -92,7 +110,9 @@ defmodule Eab.ModelStudio do
       parts = String.split(value, ".")
       numerator = String.to_integer(Enum.join(parts))
       decimals = byte_size(Enum.at(parts, 1, ""))
-      numerator > 0 and numerator * 1000 <= limit * Integer.pow(10, decimals)
+
+      numerator > 0 and
+        (limit == :disabled or numerator * 1000 <= limit * Integer.pow(10, decimals))
     else
       false
     end
@@ -146,7 +166,7 @@ defmodule Eab.ModelStudio do
     unless is_list(messages) and messages != [] and Enum.all?(messages, &text_message?/1) and
              is_list(tools) and
              Enum.all?(tools, &match?(%{"type" => "function", "function" => %{}}, &1)) and
-             not cache_control?([messages, tools]),
+             not cache_control?([messages, tools, body["tool_choice"]]),
            do: raise("Model Studio accepts only text history and local function tools")
 
     # Allowlist the request fields. Never pass through provider tools, web search,

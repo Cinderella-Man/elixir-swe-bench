@@ -81,6 +81,81 @@ defmodule Eab.ModelStudioTest do
     Pi.state(endpoint, @key, Model.settings(endpoint), prefix, fn _ -> :ok end, false)
   end
 
+  # Frankfurt Global returns these five prices together for Qwen3.8 Flash.
+  defp flash_prices do
+    for {type, price} <- [
+          {"input_token", "0.113"},
+          {"output_token", "0.382"},
+          {"input_token_cache", "0.014"},
+          {"input_token_cache_creation_5m", "0.177"},
+          {"input_token_cache_read", "0.014"}
+        ] do
+      %{"type" => type, "price" => price, "price_unit" => "Per 1M tokens"}
+    end
+  end
+
+  defp quote_flash(tiers, post) do
+    mock(post, "0.382", "global", "0.113")
+    transport = Application.fetch_env!(:eab, :http_request)
+
+    Application.put_env(:eab, :http_request, fn opts ->
+      case opts[:method] do
+        :get ->
+          {:ok, response} = transport.(opts)
+          prices = Enum.map(tiers, &%{"prices" => &1})
+          {:ok, put_in(response, [:body, "output", "models", Access.at(0), "prices"], prices)}
+
+        :post ->
+          transport.(opts)
+      end
+    end)
+  end
+
+  test "Frankfurt Flash accepts the live cache price table and counts cached input at full price",
+       %{prefix: prefix} do
+    Budget.initialize!(5000, @future)
+
+    quote_flash([flash_prices()], fn opts ->
+      refute Jason.encode!(opts[:json]) =~ "cache_control"
+      assert Budget.status().held == "$0.47"
+      {:ok, %{status: 200, body: String.replace(stream(true), @model, "qwen3.8-flash")}}
+    end)
+
+    endpoint = ModelStudio.discover("qwen3.8-flash", @key, "global", @fr_host)
+    state = Pi.state(endpoint, @key, Model.settings(endpoint), prefix, fn _ -> :ok end, false)
+    assert {%{"status" => 200}, _} = PiGateway.request(@frame, state)
+
+    assert %{"cache_read_input_tokens" => 8000, "cost_upper_bound_nanos" => 1_970_000} =
+             Store.read("#{prefix}/usage-0000.json")
+
+    assert Budget.status().held == "$0.00"
+  end
+
+  test "a second price tier with an unexpected charge still blocks the request", %{prefix: prefix} do
+    Budget.initialize!(5000, @future)
+    reject = fn _ -> flunk("unexpected generation") end
+    mock(reject, "0.382", "global", "0.113")
+    endpoint = ModelStudio.discover("qwen3.8-flash", @key, "global", @fr_host)
+    state = Pi.state(endpoint, @key, Model.settings(endpoint), prefix, fn _ -> :ok end, false)
+    prices = flash_prices()
+
+    for invalid <- [
+          tl(prices),
+          List.delete_at(prices, 1),
+          put_in(prices, [Access.at(0), "price_unit"], "Per 1K tokens"),
+          put_in(prices, [Access.at(1), "price"], "0.382000000001"),
+          put_in(prices, [Access.at(2), "price"], "0.114"),
+          put_in(prices, [Access.at(2), "type"], "input_token_cache_surcharge"),
+          put_in(prices, [Access.at(3), "price"], nil),
+          put_in(prices, [Access.at(4), "price_unit"], "per hour")
+        ] do
+      quote_flash([prices, invalid], reject)
+      {_, blocked} = PiGateway.request(@frame, state)
+      assert blocked.error =~ "prices"
+      assert Budget.status().remaining == "$50.00"
+    end
+  end
+
   test "discovery never generates and model-specific efforts are frozen", %{prefix: prefix} do
     mock(fn _ -> flunk("unexpected generation") end, "0.3")
     endpoint = state(prefix).endpoint
@@ -132,6 +207,7 @@ defmodule Eab.ModelStudioTest do
 
     for extra <- [
           %{"tools" => [%{"type" => "web_search"}]},
+          %{"tool_choice" => %{"cache_control" => %{"type" => "ephemeral"}}},
           %{"messages" => [%{"role" => "user", "content" => [%{"type" => "image_url"}]}]},
           %{"messages" => [%{"role" => "user", "content" => "text", "cache_control" => %{}}]}
         ] do
