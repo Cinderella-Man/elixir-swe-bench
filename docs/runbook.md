@@ -151,7 +151,7 @@ EAB_MEMORY_HOSTS=10.77.0.2
 
 ## Alibaba Cloud Model Studio
 
-First check the [savings plan balance and expiry](https://billing-cost.console.alibabacloud.com/resource/spn/overview). On a new controller volume, provision **one** allowance for all Model Studio keys and runs, including single cases, reruns and resumes. Use the smaller of the remaining allowance and 5,000 US cents. Replace the example UTC cutoff with a time safely before the plan expires.
+First check the [savings plan balance and expiry](https://billing-cost.console.alibabacloud.com/resource/spn/overview). On a new controller volume, provision **one** allowance across all Model Studio regions, workspaces, keys and runs, including single cases, reruns and resumes. Use the smaller of the remaining allowance and 5,000 US cents. Replace the example UTC cutoff with a time safely before the plan expires.
 
 ```sh
 docker compose exec -T benchmark bin/eab rpc 'Eab.ModelStudio.Budget.initialize!(5000, ~U[2027-01-01 00:00:00Z])'
@@ -159,18 +159,37 @@ docker compose exec -T benchmark bin/eab rpc 'Eab.ModelStudio.Budget.initialize!
 
 The command refuses to overwrite an existing budget. Keep `/data/model-studio/budget.json` across restarts. A missing, corrupt or expired budget blocks generation. Never reset a budget or restore an older copy to recover an interrupted run. Reconcile any missing records and outstanding reservations with Alibaba billing before moving a budget to a new volume.
 
-Choose **Alibaba Cloud**, select a model, and enter a standard [Singapore API key](https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key) in the dashboard. The controller keeps the key in memory and Pi receives a placeholder. Connect again after a reload. Connecting queries [model metadata](https://www.alibabacloud.com/help/en/model-studio/list-models) without generating a response. The controller checks the model ID, function calling, context window and price tiers on connection and before generation. A missing quote, unknown price category or increase beyond the reviewed ceiling blocks the call. The integration uses Singapore's International endpoint and the OpenAI-compatible Chat Completions API.
+Choose **Alibaba Cloud**. Match the deployment to the workspace that issued your key.
 
-| Qwen models | Dashboard reasoning choices |
+| Deployment | Connection |
 | --- | --- |
-| 4 Max, 4 35B-A3B | Off, low, high, xhigh |
-| 3.8 Max, 3.8 Max 0902, 3.8 Flash, 3.8 2.4T-A95B, 3.8 27B, 3.6 Flash | Off, low, medium, xhigh |
-| 3.7 Max, Plus and Flash, 3.6 Plus, 3.5 Plus and Flash | Off, on |
-| 3 Coder Flash | Off |
+| Frankfurt · Global | In [Frankfurt Workspaces](https://modelstudio.console.alibabacloud.com/eu-central-1/settings/workspace), copy the Global workspace's **API Host**. Use its [Frankfurt API key](https://modelstudio.console.alibabacloud.com/eu-central-1/settings/api-key). Global inference can run outside the EU. |
+| Frankfurt · European Union | Use the host and key of a European Union workspace. Changing the dropdown alone cannot change where Alibaba runs inference. |
+| Singapore · International | Use a standard [Singapore API key](https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key). The shared International host is fixed. |
+
+The Frankfurt field accepts a workspace ID, a host such as `ws-example.eu-central-1.maas.aliyuncs.com`, or its HTTPS API base URL. Discovery and generation use the same [dedicated workspace host](https://www.alibabacloud.com/help/en/model-studio/germany-frankfurt-global). The key stays in controller memory and Pi receives a placeholder. Changing deployment disconnects the key. Reconnect after a reload.
+
+Optionally, set a controller default with the following command, replacing the example host with your workspace's **API Host** and choosing `global` or `european-union`. This writes only the host and scope to `/data/model-studio/default-workspace.json`. It leaves the spending ledger untouched.
+
+```sh
+docker compose exec -T benchmark bin/eab rpc 'Eab.ModelStudio.Workspace.configure!("global", "ws-example.eu-central-1.maas.aliyuncs.com")'
+```
+
+Select a model and click **Connect**. Connecting queries [model metadata](https://www.alibabacloud.com/help/en/model-studio/list-models) without generating a response. The menu shows reviewed candidates for that deployment, including snapshots. Access depends on the workspace. The controller checks the model ID, function calling, context window and price tiers on connection and before generation. A missing quote, unknown price category or increase beyond the reviewed ceiling blocks the call. Requests use the OpenAI-compatible Chat Completions API.
+
+| Model examples | Dashboard reasoning choices |
+| --- | --- |
+| Qwen4 Max, Qwen4 35B-A3B | Off, low, high, xhigh |
+| Qwen3.8 Max, Qwen3.8 Flash, Qwen3.6 Flash | Off, low, medium, xhigh |
+| Qwen3.7 Max, Plus and Flash, Qwen3.5 Plus and Flash | Off, on |
+| Qwen3 Coder Flash | Off |
+| DeepSeek V4.1 Flash, Kimi K3 | Off, low, high, max |
+| GLM 5.3 and 5.4 | Low, high, max |
+| Kimi K3.1 Pro | Off, low, medium, high, max |
 
 The menu groups [equivalent effort values](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions). Under **Run scope**, choose one unscored case to try the connection or **Full benchmark**. Both generate billable requests. Attempts run one at a time. The case token threshold includes reasoning and is checked between replies. A provider failure stops further attempts and queued runs.
 
-Before each generation, the controller reserves the entire context window at the higher of the reviewed [input and output price ceilings](https://www.alibabacloud.com/help/en/model-studio/model-pricing). It stops early if that amount is unavailable. A complete stream with valid usage releases the unused portion. The controller counts all input at the full input ceiling, including [automatically cached tokens](https://www.alibabacloud.com/help/en/model-studio/context-cache), and all output at the output ceiling. It ignores discounts and free quotas. The per-call usage file records the resulting cost bound in billionths of a US dollar. Failed, cancelled and ambiguous calls keep their full reservation and are never automatically retried.
+Before each generation, the controller reserves the entire context window at the higher of the reviewed [input and output price ceilings](https://www.alibabacloud.com/help/en/model-studio/model-pricing). When a model is available in both Frankfurt scopes, the controller uses the higher input and output ceilings across the two. This protects the shared budget even if the scope selector differs from the actual workspace. It stops early if the reservation is unavailable. A complete stream with valid usage releases the unused portion. The controller counts all input at the full input ceiling, including [automatically cached tokens](https://www.alibabacloud.com/help/en/model-studio/context-cache), and all output at the output ceiling. It ignores discounts and free quotas. The per-call usage file records the resulting cost bound in billionths of a US dollar. Failed, cancelled and ambiguous calls keep their full reservation and are never automatically retried.
 
 This limit covers requests through this controller volume. Alibaba's [savings plan](https://www.alibabacloud.com/help/en/model-studio/savings-plan-and-resource-package) can leave cache charges payable separately. Only text and Pi's local function tools are enabled. Explicit caching, hosted tools and web search are disabled. Keep other applications and controller volumes off the same allowance and check the account's actual charges separately.
 

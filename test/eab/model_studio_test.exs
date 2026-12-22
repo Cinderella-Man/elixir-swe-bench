@@ -1,10 +1,11 @@
 defmodule Eab.ModelStudioTest do
   use ExUnit.Case, async: false
   alias Eab.{Command, Model, ModelStudio, Pi, PiGateway, Store}
-  alias Eab.ModelStudio.Budget
+  alias Eab.ModelStudio.{Budget, Catalog, Workspace}
 
   @key "sk-singapore-test-only"
   @model "qwen4-max"
+  @fr_host "ws-test123.eu-central-1.maas.aliyuncs.com"
   @body %{"messages" => [%{"role" => "user", "content" => "hello"}]}
   @frame %{"id" => "1", "method" => "POST", "path" => "/v1/chat/completions", "body" => @body}
   @future ~U[2099-01-01 00:00:00Z]
@@ -22,7 +23,12 @@ defmodule Eab.ModelStudioTest do
     %{prefix: prefix}
   end
 
-  defp mock(post, output \\ "4.50") do
+  defp mock(post, output \\ "4.50", site \\ "international", input \\ "0.05") do
+    origin =
+      if site == "international",
+        do: "https://dashscope-intl.aliyuncs.com",
+        else: "https://" <> @fr_host
+
     Application.put_env(:eab, :http_request, fn opts ->
       assert opts[:retry] == false and opts[:redirect] == false
       assert opts[:headers] == [{"authorization", "Bearer " <> @key}]
@@ -31,11 +37,11 @@ defmodule Eab.ModelStudioTest do
         :get ->
           assert String.starts_with?(
                    opts[:url],
-                   "https://dashscope-intl.aliyuncs.com/api/v1/models?"
+                   origin <> "/api/v1/models?"
                  )
 
           params = URI.decode_query(URI.parse(opts[:url]).query)
-          assert params["service_site"] == "international"
+          assert params["service_site"] == site
 
           model = %{
             "model" => params["model"],
@@ -46,7 +52,7 @@ defmodule Eab.ModelStudioTest do
                 "prices" => [
                   %{
                     "type" => "input_token",
-                    "price" => "0.05",
+                    "price" => input,
                     "price_unit" => "per million tokens"
                   },
                   %{
@@ -63,7 +69,7 @@ defmodule Eab.ModelStudioTest do
 
         :post ->
           assert opts[:url] ==
-                   "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions"
+                   origin <> "/compatible-mode/v1/chat/completions"
 
           post.(opts)
       end
@@ -133,6 +139,152 @@ defmodule Eab.ModelStudioTest do
         ModelStudio.payload(Map.merge(@body, extra), endpoint, Model.settings(endpoint))
       end
     end
+  end
+
+  test "a Frankfurt workspace cannot send a key to another region or an arbitrary origin" do
+    Application.put_env(:eab, :http_request, fn _ -> flunk("key left controller") end)
+
+    for invalid <- [
+          "",
+          "sk-a-secret",
+          "ws-test123.invalid",
+          "ws-test123.ap-southeast-1.maas.aliyuncs.com",
+          "https://#{@fr_host}.example.com",
+          "https://#{@fr_host}@example.com",
+          "https://user@#{@fr_host}",
+          "http://#{@fr_host}",
+          "#{@fr_host}:443",
+          "#{@fr_host}?test",
+          "#{@fr_host}/api/v1/models",
+          "#{@fr_host}/#test",
+          "ws-test123..eu-central-1.maas.aliyuncs.com"
+        ] do
+      assert_raise ArgumentError, fn -> ModelStudio.discover(@model, @key, "global", invalid) end
+    end
+
+    assert_raise ArgumentError, fn ->
+      ModelStudio.discover(@model, @key, "international", @fr_host)
+    end
+
+    assert_raise ArgumentError, fn ->
+      ModelStudio.discover(@model, @key, "european-union", @fr_host)
+    end
+
+    assert_raise ArgumentError, fn -> ModelStudio.discover(@model, @key, "fake", @fr_host) end
+
+    assert Workspace.new!("global", "llm-myproject").origin ==
+             "https://llm-myproject.eu-central-1.maas.aliyuncs.com"
+
+    for valid <- [
+          "ws-test123",
+          @fr_host,
+          "https://#{@fr_host}/",
+          "https://#{@fr_host}/compatible-mode/v1",
+          "#{@fr_host}/api/v1/"
+        ] do
+      assert Workspace.new!("global", valid).host == @fr_host
+    end
+
+    mock(fn _ -> flunk("generation") end, "4.24", "global")
+    endpoint = ModelStudio.discover(@model, @key, "global", @fr_host)
+    Application.put_env(:eab, :http_request, fn _ -> flunk("key left controller") end)
+
+    assert_raise ArgumentError, fn ->
+      Model.unchanged!(Map.put(endpoint, "url", "https://example.com/compatible-mode/v1"), @key)
+    end
+
+    assert_raise RuntimeError, fn ->
+      Model.unchanged!(put_in(endpoint, ["profile", "region"], "ap-southeast-1"), @key)
+    end
+  end
+
+  test "each Frankfurt model accepts its advertised efforts with the right provider fields" do
+    assert "qwen3.8-flash" in ModelStudio.models("european-union")
+    assert "qwen4-max" in ModelStudio.models("global")
+    refute "qwen4-max" in ModelStudio.models("european-union")
+    assert ModelStudio.efforts("glm-5.3", "global") == ~w(max high low)
+    assert ModelStudio.efforts("kimi-k3.1-pro", "global") == ~w(max high medium low off)
+    assert ModelStudio.efforts("deepseek-v4-pro", "global") == ~w(high max off)
+
+    for site <- ["global", "european-union"] do
+      ids = ModelStudio.models(site)
+      assert ids == Enum.uniq(ids)
+
+      for id <- ids do
+        {_, choices, input, output} = Catalog.spec!(site, id)
+        price = fn rate -> :erlang.float_to_binary(rate / 1000, decimals: 3) end
+        mock(fn _ -> flunk("generation") end, price.(output), site, price.(input))
+        endpoint = ModelStudio.discover(id, @key, site, @fr_host)
+        assert endpoint["profile"]["region"] == "eu-central-1"
+        assert endpoint["profile"]["service_site"] == site
+        assert ModelStudio.maximum(endpoint) >= output * 1_000_000
+
+        assert_raise ArgumentError, fn ->
+          Model.settings(endpoint, %{"reasoning_effort" => "unknown"})
+        end
+
+        for effort <- choices do
+          settings = Model.settings(endpoint, %{"reasoning_effort" => effort})
+          payload = ModelStudio.payload(@body, endpoint, settings)
+          assert payload["model"] == id
+          assert payload["reasoning_effort"] == if(effort in ~w(on off), do: nil, else: effort)
+
+          if length(choices) > 1 and "off" in choices do
+            assert payload["enable_thinking"] == (effort != "off")
+          else
+            refute Map.has_key?(payload, "enable_thinking")
+          end
+        end
+      end
+    end
+  end
+
+  test "a Frankfurt completion and Singapore compete for the same persisted allowance", %{
+    prefix: prefix
+  } do
+    Budget.initialize!(451, @future)
+
+    mock(
+      fn opts ->
+        assert opts[:json]["reasoning_effort"] == "xhigh"
+        assert Budget.status().held == "$4.24"
+        {:ok, %{status: 200, body: stream(true)}}
+      end,
+      "4.240",
+      "global",
+      "1.413"
+    )
+
+    endpoint = ModelStudio.discover(@model, @key, "global", @fr_host)
+    settings = Model.settings(endpoint, %{"reasoning_effort" => "xhigh"})
+    state = Pi.state(endpoint, @key, settings, prefix, fn _ -> :ok end, false)
+    assert {%{"status" => 200}, _} = PiGateway.request(@frame, state)
+    assert Store.read("#{prefix}/usage-0000.json")["cost_upper_bound_nanos"] == 18_370_000
+    assert Budget.status().remaining == "$4.49"
+    assert Budget.status().held == "$0.00"
+    mock(fn _ -> flunk("second allowance") end)
+    {_, blocked} = PiGateway.request(@frame, state(prefix))
+    assert blocked.error =~ "cannot cover"
+    mock(fn _ -> flunk("quote increase") end, "4.241", "global")
+    {_, blocked} = PiGateway.request(@frame, state)
+    assert blocked.error =~ "prices"
+    assert Budget.status().remaining == "$4.49"
+  end
+
+  test "the workspace determines series identity by deployment and both Frankfurt rates are covered" do
+    endpoints =
+      for site <- ["global", "european-union", "international"] do
+        mock(fn _ -> flunk("generation") end, "0.382", site)
+        host = if site == "international", do: "", else: @fr_host
+        endpoint = ModelStudio.discover("qwen3.8-flash", @key, site, host)
+        assert ModelStudio.maximum(endpoint) == 470_000_000
+        assert endpoint["profile"]["input_nanos"] == 150
+        setup = Eab.Series.setup(%{"model" => endpoint})
+        refute Jason.encode!(setup) =~ "ws-test123"
+        setup["model"]
+      end
+
+    assert length(Enum.uniq(endpoints)) == 3
   end
 
   test "a missing, exhausted, expired or corrupt budget never sends a POST", %{prefix: prefix} do

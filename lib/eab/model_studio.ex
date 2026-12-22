@@ -1,71 +1,49 @@
 defmodule Eab.ModelStudio do
   @moduledoc """
-  Singapore Model Studio, using Pi's OpenAI Chat Completions transport.
-  Discovery and generation use fixed destinations. Pi never receives the key.
+  Model Studio through Pi's OpenAI Chat Completions transport.
+  Discovery and generation use the same validated origin. Pi never receives the key.
   """
   alias Eab.{Activity, Model, Store}
-  alias Eab.ModelStudio.Budget
+  alias Eab.ModelStudio.{Budget, Catalog, Workspace}
 
-  @host "https://dashscope-intl.aliyuncs.com"
-  @url @host <> "/compatible-mode/v1"
-  # Singapore International list prices, 2026-12-22, in nano-USD per token.
-  # Use the highest tier even for short prompts. Never budget promotional prices.
-  @qwen4 ~w(high low xhigh off)
-  @qwen38 ~w(xhigh medium low off)
-  @switch ~w(on off)
-  @models [
-    {"qwen4-max", @qwen4, 1500, 4500},
-    {"qwen4-35b-a3b", @qwen4, 60, 360},
-    {"qwen3.8-max", @qwen38, 2000, 6000},
-    {"qwen3.8-max-0902", @qwen38, 2000, 6000},
-    {"qwen3.8-flash", @qwen38, 150, 470},
-    {"qwen3.8-2.4t-a95b", @qwen38, 2000, 6000},
-    {"qwen3.8-27b", @qwen38, 500, 3000},
-    {"qwen3.7-max", @switch, 2500, 7500},
-    {"qwen3.7-plus", @switch, 1200, 4800},
-    {"qwen3.7-flash", @switch, 200, 800},
-    {"qwen3.6-plus", @switch, 2000, 6000},
-    {"qwen3.6-flash", @qwen38, 1000, 4000},
-    {"qwen3.5-plus", @switch, 500, 3000},
-    {"qwen3.5-flash", @switch, 100, 400},
-    {"qwen3-coder-flash", ["off"], 1600, 9600}
-  ]
+  def models(site \\ "international"), do: Catalog.models(site)
+  def efforts(id, site \\ "international"), do: elem(Catalog.spec!(site, id), 1)
 
-  def models, do: Enum.map(@models, &elem(&1, 0))
-
-  defp spec!(id) do
-    List.keyfind(@models, id, 0) || raise ArgumentError, "Choose a supported Qwen model"
-  end
-
-  def efforts(id), do: elem(spec!(id), 1)
-
-  def discover(id, key) do
-    {_, efforts, input, output} = spec!(id)
+  def discover(id, key, site \\ "international", host \\ "") do
+    workspace = Workspace.new!(site, host)
+    {_, efforts, input, output} = Catalog.spec!(site, id)
     validate_key!(key)
-    url = @host <> "/api/v1/models?language=en-US&service_site=international&model=" <> id
+    query = URI.encode_query(language: "en-US", service_site: site, model: id)
+    url = workspace.origin <> "/api/v1/models?" <> query
     response = request!(key, method: :get, url: url, receive_timeout: 30_000)
 
     with %{"success" => true, "output" => %{"models" => [%{"model" => ^id} = row]}} <- response,
+         true <- row["service_site"] in [nil, site],
          true <- row["inference_provider"] in [nil, "alibaba-cloud-modelstudio", "aliyun-bailian"],
          true <- "function-calling" in (row["features"] || []),
          %{"context_window" => context} when is_integer(context) and context > 0 <-
            row["model_info"] do
       verify_rates!(row["prices"], input, output)
+      {ceiling_in, ceiling_out} = Catalog.ceilings(site, id)
+      singapore = site == "international"
+      label = if singapore, do: "Singapore", else: Workspace.label(site)
+      deployment = if singapore, do: %{}, else: %{"service_site" => site}
 
       %{
         "backend" => "model_studio",
         "model" => id,
-        "url" => @url,
+        "url" => workspace.url,
         "context" => context,
-        "profile" => %{
-          "billing" => "model_studio",
-          "transport" => "chat_completions",
-          "region" => "ap-southeast-1",
-          "snapshot" => row["equivalent_snapshot"],
-          "efforts" => efforts,
-          "input_nanos" => input,
-          "output_nanos" => output
-        },
+        "profile" =>
+          Map.merge(deployment, %{
+            "billing" => "model_studio",
+            "transport" => "chat_completions",
+            "region" => Workspace.region(site),
+            "snapshot" => row["equivalent_snapshot"],
+            "efforts" => efforts,
+            "input_nanos" => ceiling_in,
+            "output_nanos" => ceiling_out
+          }),
         "identity" => %{
           "version" => 1,
           "name" => id,
@@ -75,11 +53,11 @@ defmodule Eab.ModelStudio do
           "size_bytes" => nil,
           "parameter_count" => nil
         },
-        "identity_note" => "Alibaba Cloud Model Studio model ID, Singapore."
+        "identity_note" => "Alibaba Cloud Model Studio model ID, #{label}."
       }
     else
       _ ->
-        raise "Model Studio did not confirm #{id} with function calling and a context limit in Singapore"
+        raise "Model Studio did not confirm #{id} with function calling and a context limit in #{Workspace.label(site)}"
     end
   end
 
@@ -123,9 +101,9 @@ defmodule Eab.ModelStudio do
   defp within_price?(_, _), do: false
 
   def unchanged!(endpoint, key) do
-    assert_endpoint!(endpoint)
+    workspace = Workspace.from_endpoint!(endpoint)
 
-    unless endpoint == discover(endpoint["model"], key),
+    unless endpoint == discover(endpoint["model"], key, workspace.site, workspace.host),
       do: raise("Model Studio model, snapshot or context changed. Reconnect before running.")
 
     :ok
@@ -136,18 +114,13 @@ defmodule Eab.ModelStudio do
              not String.starts_with?(key, "sk-sp-") and not String.match?(key, ~r/\s/),
            do:
              raise(
-               "Enter a Singapore Model Studio API key. Token Plan and Coding Plan keys cannot be used."
+               "Enter a standard Model Studio key for the selected region. Token Plan and Coding Plan keys cannot be used."
              )
   end
 
-  defp assert_endpoint!(endpoint) do
-    unless endpoint["backend"] == "model_studio" and endpoint["url"] == @url,
-      do: raise("Model Studio keys can only be sent to the Singapore endpoint")
-  end
-
   def settings(endpoint, input) do
-    assert_endpoint!(endpoint)
-    choices = efforts(endpoint["model"])
+    workspace = Workspace.from_endpoint!(endpoint)
+    choices = efforts(endpoint["model"], workspace.site)
     effort = input["reasoning_effort"] || hd(choices)
     unless effort in choices, do: raise(ArgumentError, "Unsupported Model Studio thinking level")
 
@@ -186,7 +159,9 @@ defmodule Eab.ModelStudio do
       })
 
     case {endpoint["model"], effort} do
-      {"qwen3-coder-flash", "off"} -> payload
+      {"qwen3-coder-flash" <> _, "off"} -> payload
+      {"kimi-k2.7-code", "on"} -> payload
+      {id, level} when id in ["glm-5.3", "glm-5.4"] -> Map.put(payload, "reasoning_effort", level)
       {_, "off"} -> Map.put(payload, "enable_thinking", false)
       {_, "on"} -> Map.put(payload, "enable_thinking", true)
       {_, level} -> Map.merge(payload, %{"enable_thinking" => true, "reasoning_effort" => level})
@@ -220,13 +195,17 @@ defmodule Eab.ModelStudio do
 
   # The context window includes the entire prompt and the complete reply.
   # Price every position as output for admission, irrespective of Pi's estimates.
+  defp rates(endpoint) do
+    workspace = Workspace.from_endpoint!(endpoint)
+    Catalog.ceilings(workspace.site, endpoint["model"])
+  end
+
   def maximum(endpoint) do
-    {_, _, input, output} = spec!(endpoint["model"])
+    {input, output} = rates(endpoint)
     endpoint["context"] * max(input, output)
   end
 
   def check!(endpoint, key) do
-    assert_endpoint!(endpoint)
     validate_key!(key)
     Budget.check!(maximum(endpoint))
   end
@@ -254,7 +233,7 @@ defmodule Eab.ModelStudio do
         try do
           request!(key,
             method: :post,
-            url: @url <> "/chat/completions",
+            url: endpoint["url"] <> "/chat/completions",
             json: payload,
             into: into,
             decode_body: false,
@@ -295,7 +274,7 @@ defmodule Eab.ModelStudio do
              reasoning in 0..output,
            do: raise("Incomplete or invalid Model Studio usage. The full reservation stays held.")
 
-    {_, _, in_rate, out_rate} = spec!(endpoint["model"])
+    {in_rate, out_rate} = rates(endpoint)
     # Both cache hits and reasoning are already included in their respective totals.
     %{
       "input_tokens" => input,

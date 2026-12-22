@@ -5,6 +5,77 @@ defmodule EabWeb.ModelStudioTest do
   @endpoint EabWeb.Endpoint
   @key "sk-singapore-ui-test"
 
+  test "Frankfurt defaults, switching deployments and disconnecting never reuse a key across workspaces" do
+    parent = self()
+    host = "ws-test123.eu-central-1.maas.aliyuncs.com"
+    Eab.ModelStudio.Workspace.configure!("global", host)
+    Eab.ModelStudio.Budget.initialize!(5000, ~U[2099-01-01 00:00:00Z])
+
+    on_exit(fn ->
+      Application.delete_env(:eab, :http_request)
+      File.rm_rf!(Eab.Store.path("model-studio"))
+    end)
+
+    Application.put_env(:eab, :http_request, fn opts ->
+      params = URI.decode_query(URI.parse(opts[:url]).query)
+      id = params["model"]
+
+      send(
+        parent,
+        {:request, opts[:method], URI.parse(opts[:url]).host, params["service_site"], id}
+      )
+
+      model = %{
+        "model" => id,
+        "features" => ["function-calling"],
+        "model_info" => %{"context_window" => 1_000_000},
+        "prices" => [
+          %{
+            "prices" => [
+              %{"type" => "input_token", "price" => "0.05", "price_unit" => "per million tokens"},
+              %{"type" => "output_token", "price" => "0.30", "price_unit" => "per million tokens"}
+            ]
+          }
+        ]
+      }
+
+      {:ok, %{status: 200, body: %{"success" => true, "output" => %{"models" => [model]}}}}
+    end)
+
+    {:ok, view, _} = live(build_conn(), "/")
+    view |> form("#provider-choice", provider: "model_studio") |> render_change()
+    assert has_element?(view, "#studio-site option[value=global][selected]")
+    assert has_element?(view, "#studio-host[value='#{host}']")
+    assert has_element?(view, "#studio-model option[value='glm-5.3']")
+    view |> form("#studio-key-form", host: "example.com", key: @key) |> render_submit()
+    assert render_async(view, 5000) =~ "Enter the Frankfurt API Host"
+    refute_received {:request, _, _, _, _}
+
+    view |> form("#studio-key-form", host: host, key: @key) |> render_submit()
+    refute render_async(view, 5000) =~ @key
+    assert_received {:request, :get, ^host, "global", "qwen4-35b-a3b"}
+    assert has_element?(view, "#studio-budget", "$0.34")
+    assert has_element?(view, "#provider-panel", "$0.339")
+    view |> form("#studio-model-form", model: "glm-5.3") |> render_change()
+    render_async(view, 5000)
+    assert_received {:request, :get, ^host, "global", "glm-5.3"}
+    refute has_element?(view, "#studio-effort option[value=off]")
+    assert has_element?(view, "#studio-effort option[value=max]")
+
+    view |> form("#studio-site-form", site: "european-union") |> render_change()
+    render_async(view, 5000)
+    assert has_element?(view, "#studio-key-form")
+    assert has_element?(view, "#studio-host[value='']")
+    refute has_element?(view, "#studio-model option[value='glm-5.3']")
+    assert has_element?(view, "#studio-model option[value='qwen3.8-flash'][selected]")
+    view |> form("#studio-site-form", site: "international") |> render_change()
+    render_async(view, 5000)
+    refute has_element?(view, "#studio-host")
+    assert has_element?(view, "#studio-budget", "$50.00")
+    refute_received {:request, _, _, _, _}
+    refute File.read!(Eab.Store.path("model-studio/default-workspace.json")) =~ @key
+  end
+
   test "model choices, budget and effort follow the connected key and a pilot starts one case" do
     parent = self()
     reset = Map.new([:runner, :cleanup, :http_request], &{&1, Application.get_env(:eab, &1)})

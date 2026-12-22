@@ -53,6 +53,7 @@ defmodule Eab.Series do
           "quantization" => identity["quantization"],
           "api_model" => if(model["backend"] in @api_backends, do: model["model"])
         }
+        |> put_deployment(profile)
         |> put_creator(creator(run))
         |> put_hashes(weights(run)),
       "chat_template_sha256" =>
@@ -63,6 +64,17 @@ defmodule Eab.Series do
     }
     |> put_allowance(Eab.Allowance.table(protocol["inventory"], cases))
   end
+
+  # Separate the Frankfurt deployments. Keep existing Singapore series IDs stable
+  # and workspace identifiers out of the public setup.
+  defp put_deployment(model, %{
+         "billing" => "model_studio",
+         "region" => region,
+         "service_site" => site
+       }),
+       do: Map.put(model, "deployment", region <> "/" <> site)
+
+  defp put_deployment(model, _profile), do: model
 
   # Runs made under different token allowances never join (ADR 0021). Series of a release
   # without allowances keep their IDs.

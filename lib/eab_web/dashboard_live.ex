@@ -23,7 +23,7 @@ defmodule EabWeb.DashboardLive do
   }
 
   alias Eab.ClaudeCode.Broker
-  alias Eab.ModelStudio.Budget
+  alias Eab.ModelStudio.{Budget, Workspace}
 
   # A local run has no generated-token setting: the context window is its only limit (ADR 0016).
   @defaults %{
@@ -48,6 +48,8 @@ defmodule EabWeb.DashboardLive do
         local_url: "",
         local_key: "",
         claude_key: "",
+        studio_site: nil,
+        studio_host: "",
         studio_model: "qwen4-35b-a3b",
         studio_budget: nil,
         studio_case: "",
@@ -252,11 +254,25 @@ defmodule EabWeb.DashboardLive do
   end
 
   def handle_event("provider", %{"provider" => "model_studio"}, socket) do
+    default = Workspace.default()
+    site = socket.assigns.studio_site || (default && default.site) || "global"
+
     {:noreply,
      socket
      |> switch_provider("model_studio")
-     |> assign(url: "", models: [], key: "", studio_budget: Budget.status())
-     |> discover_studio()}
+     |> select_studio_site(site, default)}
+  end
+
+  def handle_event(
+        "studio_site",
+        %{"site" => site},
+        %{assigns: %{provider: "model_studio"}} = socket
+      ) do
+    if List.keymember?(Workspace.deployments(), site, 0) do
+      {:noreply, select_studio_site(socket, site, Workspace.default())}
+    else
+      {:noreply, assign(socket, key: "", endpoint: nil, error: "Choose a supported deployment")}
+    end
   end
 
   def handle_event(
@@ -264,19 +280,32 @@ defmodule EabWeb.DashboardLive do
         %{"model" => model},
         %{assigns: %{provider: "model_studio"}} = socket
       ) do
-    if model in ModelStudio.models() do
+    if model in ModelStudio.models(socket.assigns.studio_site) do
       {:noreply, socket |> assign(studio_model: model) |> discover_studio()}
     else
-      {:noreply, assign(socket, endpoint: nil, error: "Choose a supported Qwen model")}
+      {:noreply, assign(socket, endpoint: nil, error: "Choose a model for this deployment")}
     end
   end
 
   def handle_event(
         "studio_connect",
-        %{"key" => key},
+        %{"key" => key} = params,
         %{assigns: %{provider: "model_studio"}} = socket
       ) do
-    {:noreply, socket |> assign(key: String.trim(key)) |> discover_studio()}
+    host =
+      if socket.assigns.studio_site == "international",
+        do: "",
+        else: params["host"] || socket.assigns.studio_host
+
+    try do
+      workspace = Workspace.new!(socket.assigns.studio_site, host)
+
+      {:noreply,
+       socket |> assign(key: String.trim(key), studio_host: workspace.host) |> discover_studio()}
+    rescue
+      error in ArgumentError ->
+        {:noreply, assign(socket, key: "", endpoint: nil, error: Exception.message(error))}
+    end
   end
 
   def handle_event("studio_scope", %{"case" => id}, socket),
@@ -1088,12 +1117,38 @@ defmodule EabWeb.DashboardLive do
     assign(socket, provider: provider, saved_settings: saved, settings: saved[provider])
   end
 
+  defp select_studio_site(socket, site, default) do
+    host = if default && default.site == site, do: default.host, else: ""
+    model = socket.assigns.studio_model
+    model = if model in ModelStudio.models(site), do: model, else: "qwen3.8-flash"
+
+    socket
+    |> assign(
+      url: "",
+      models: [],
+      key: "",
+      studio_budget: Budget.status(),
+      studio_case: "",
+      studio_site: site,
+      studio_host: host,
+      studio_model: model
+    )
+    |> discover_studio()
+  end
+
+  defp studio_rate(nanos) do
+    decimals = if rem(nanos, 10) == 0, do: 2, else: 3
+    "$" <> :erlang.float_to_binary(nanos / 1000, decimals: decimals)
+  end
+
   defp studio_budget(nil), do: Budget.status()
   defp studio_budget(endpoint), do: Budget.status(ModelStudio.maximum(endpoint))
 
   defp discover_studio(socket) do
-    %{key: key, studio_model: model, settings: settings} = socket.assigns
-    choices = ModelStudio.efforts(model)
+    %{key: key, studio_model: model, settings: settings, studio_site: site, studio_host: host} =
+      socket.assigns
+
+    choices = ModelStudio.efforts(model, site)
 
     settings =
       if settings["reasoning_effort"] in choices,
@@ -1105,7 +1160,7 @@ defmodule EabWeb.DashboardLive do
     |> assign(settings: settings, endpoint: nil, detecting: key != "", error: nil)
     |> start_async(:discovery, fn ->
       try do
-        {:ok, if(key != "", do: ModelStudio.discover(model, key))}
+        {:ok, if(key != "", do: ModelStudio.discover(model, key, site, host))}
       rescue
         error -> {:error, Store.redact(Exception.message(error), key)}
       end
@@ -1607,18 +1662,54 @@ defmodule EabWeb.DashboardLive do
               </details>
             </form>
             <div :if={@provider == "model_studio"} id="studio-connection" class="chatgpt-connection">
-              <p class="muted">Model Studio · Singapore</p>
+              <form id="studio-site-form" phx-change="studio_site">
+                <label for="studio-site">Model Studio deployment</label>
+                <select id="studio-site" name="site">
+                  <option
+                    :for={{site, label} <- Workspace.deployments()}
+                    value={site}
+                    selected={site == @studio_site}
+                  >
+                    {label}
+                  </option>
+                </select>
+              </form>
+              <p :if={@studio_site != "international"} class="fine-print">
+                Match the scope in <a
+                  href="https://modelstudio.console.alibabacloud.com/eu-central-1/settings/workspace"
+                  target="_blank"
+                  rel="noreferrer"
+                >Frankfurt Workspaces</a>.
+                <span :if={@studio_site == "global"}>Global inference can run outside the EU.</span>
+              </p>
               <form id="studio-model-form" phx-change="studio_model">
-                <label for="studio-model">Qwen model</label>
+                <label for="studio-model">Model</label>
                 <select id="studio-model" name="model">
-                  <option :for={id <- ModelStudio.models()} value={id} selected={id == @studio_model}>
+                  <option
+                    :for={id <- ModelStudio.models(@studio_site)}
+                    value={id}
+                    selected={id == @studio_model}
+                  >
                     {id}
                   </option>
                 </select>
               </form>
               <form :if={!@endpoint} id="studio-key-form" phx-submit="studio_connect">
+                <label :if={@studio_site != "international"} for="studio-host">
+                  Workspace API Host
+                  <input
+                    id="studio-host"
+                    name="host"
+                    type="text"
+                    value={@studio_host}
+                    placeholder="ws-… or full API Host"
+                    autocomplete="off"
+                    spellcheck="false"
+                    required
+                  />
+                </label>
                 <label for="studio-key">API key <span class="muted">· kept in memory</span></label>
-                <div class="input-row">
+                <div class="input-row" id={"studio-key-" <> @studio_site}>
                   <input id="studio-key" type="password" name="key" autocomplete="off" required />
                   <button type="submit" class="secondary" disabled={@detecting}>Connect</button>
                 </div>
@@ -1629,10 +1720,10 @@ defmodule EabWeb.DashboardLive do
               </form>
               <p class="fine-print">
                 <a
-                  href="https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"
+                  href={"https://modelstudio.console.alibabacloud.com/#{Workspace.region(@studio_site)}/settings/api-key"}
                   target="_blank"
                   rel="noreferrer"
-                >Singapore API keys</a>
+                >{if @studio_site == "international", do: "Singapore", else: "Frankfurt"} API keys</a>
                 ·
                 <a
                   href="https://billing-cost.console.alibabacloud.com/resource/spn/overview"
@@ -1656,7 +1747,7 @@ defmodule EabWeb.DashboardLive do
                 </div>
                 <p :if={@studio_budget.error} class="notice error">{@studio_budget.error}</p>
                 <p class="fine-print">
-                  Shared across all runs and keys. Cached input counts at full price and can be billed separately by Alibaba. Other apps' spending is invisible here.
+                  Shared across regions, runs and keys. Cached input counts at full price and can be billed separately by Alibaba. Other apps' spending is invisible here.
                 </p>
               </div>
               <form id="studio-scope" phx-change="studio_scope">
@@ -1858,18 +1949,24 @@ defmodule EabWeb.DashboardLive do
                 _ -> "LLAMA.CPP"
               end}</span>
               <h3>{Eab.ModelIdentity.label(@endpoint)}</h3>
+              <p
+                :if={@provider == "model_studio" and @studio_site != "international"}
+                class="fine-print"
+              >
+                Frankfurt ceilings cover both deployment scopes and all pricing tiers.
+              </p>
               <dl :if={@provider == "model_studio"}>
                 <div>
                   <dt>Context</dt><dd>{tokens(@endpoint["context"])} tokens</dd>
                 </div>
                 <div>
                   <dt>Input ceiling / 1M</dt><dd>
-                    {Budget.usd(@endpoint["profile"]["input_nanos"] * 1_000_000, :up)}
+                    {studio_rate(@endpoint["profile"]["input_nanos"])}
                   </dd>
                 </div>
                 <div>
                   <dt>Output ceiling / 1M</dt><dd>
-                    {Budget.usd(@endpoint["profile"]["output_nanos"] * 1_000_000, :up)}
+                    {studio_rate(@endpoint["profile"]["output_nanos"])}
                   </dd>
                 </div>
               </dl>
@@ -2009,7 +2106,7 @@ defmodule EabWeb.DashboardLive do
                 Reasoning effort
                 <select id="studio-effort" name="settings[reasoning_effort]">
                   <option
-                    :for={level <- ModelStudio.efforts(@studio_model)}
+                    :for={level <- ModelStudio.efforts(@studio_model, @studio_site)}
                     value={level}
                     selected={@settings["reasoning_effort"] == level}
                   >
