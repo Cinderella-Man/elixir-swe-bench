@@ -379,6 +379,8 @@ defmodule Eab.Runs do
         else: settings
 
     Checkpoints.validate_run!(run, endpoint, Model.settings(endpoint, settings))
+    # Refuse an unfunded restart before archiving the previous attempts.
+    check_provider!(run, key)
     plan = run |> Checkpoints.plan() |> rerun!(run, rerun)
 
     unless plan.restart != [] or map_size(plan.submissions) > 0,
@@ -893,6 +895,9 @@ defmodule Eab.Runs do
   defp advance_queue(%{queue: nil} = state, _run), do: state
   defp advance_queue(%{queue: %{settings: []}} = state, _run), do: %{state | queue: nil}
 
+  defp advance_queue(state, %{"model" => %{"backend" => "model_studio"}, "status" => "error"}),
+    do: drop_queue(state, "Model Studio run failed. #{unstarted(state.queue)} not started.")
+
   defp advance_queue(%{queue: queue} = state, run) do
     # A run that ended with evaluation errors still measured its other cases, so the row goes
     # on. One that finished no case found nothing to run against: its successors would not either.
@@ -956,7 +961,18 @@ defmodule Eab.Runs do
     }
   end
 
+  defp check_provider!(%{"model" => %{"backend" => "model_studio"} = endpoint} = run, key) do
+    if (run["parallel_attempts"] || 1) != 1,
+      do: raise("Model Studio runs one attempt at a time")
+
+    Eab.ModelStudio.check!(endpoint, key)
+  end
+
+  defp check_provider!(_run, _key), do: :ok
+
   defp launch(run, key, state) do
+    check_provider!(run, key)
+
     case MemoryMonitor.start(run, key) do
       {:ok, monitor, memory} ->
         launch_monitored(Map.put(run, "memory", memory), key, state, monitor)

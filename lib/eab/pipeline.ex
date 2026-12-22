@@ -70,6 +70,7 @@ defmodule Eab.Pipeline do
        lookahead: lookahead,
        workers: workers,
        parallel: parallel,
+       stop_on_attempt_error: Keyword.get(opts, :stop_on_attempt_error, false),
        ancestry: ancestry,
        baselines: MapSet.new(),
        first_started: false,
@@ -143,6 +144,13 @@ defmodule Eab.Pipeline do
       Task.shutdown(task, :brutal_kill)
       Command.await_owner(task.pid)
     end
+  end
+
+  # A metered provider error (including a refused reservation) should leave the
+  # remaining cases resumable, without launching a new workspace for each one.
+  defp advance(%{halt: message} = state) do
+    GenServer.reply(state.from, {:error, message})
+    {:stop, :normal, state}
   end
 
   defp advance(state) do
@@ -326,7 +334,11 @@ defmodule Eab.Pipeline do
       end
 
     result = state.callbacks.error.(id, message)
-    record(%{state | pending: List.delete(state.pending, id)}, id, result)
+    state = record(%{state | pending: List.delete(state.pending, id)}, id, result)
+
+    if kind == :attempt and state.stop_on_attempt_error,
+      do: Map.put(state, :halt, message),
+      else: state
   end
 
   defp record(state, id, result) do

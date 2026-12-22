@@ -116,7 +116,9 @@ defmodule Eab.Pi do
 
   defp reasoning_supported?(endpoint) do
     caps = get_in(endpoint, ["profile", "chat_template_caps"]) || %{}
-    caps["supports_thinking"] == true or caps["supports_preserve_reasoning"] == true
+
+    caps["supports_thinking"] == true or caps["supports_preserve_reasoning"] == true or
+      (endpoint["backend"] == "model_studio" and endpoint["profile"]["efforts"] != ["off"])
   end
 
   def run(box, endpoint, key, settings, prefix, prompt, instructions, emit, opts \\ []) do

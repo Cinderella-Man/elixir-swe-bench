@@ -61,6 +61,17 @@ defmodule Eab.PipelineTest do
     pid
   end
 
+  test "a metered attempt error halts the pipeline before the next case starts" do
+    start_pipeline(~w(a b), stop_on_attempt_error: true, lookahead: 1)
+    release(:prepare, "a")
+    release(:workspace, "a")
+    assert_receive {:attempt, "a", pid}, 3000
+    send(pid, :fail)
+    assert_receive {:result, "a", %{"status" => "error"}}, 3000
+    assert_receive {:finished, {:error, "synthetic attempt failure"}}, 3000
+    refute_received {:attempt, "b", _}
+  end
+
   test "baseline ancestry outside lookahead finishes in order without warming or qualifying ancestors" do
     parent = self()
 

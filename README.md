@@ -34,9 +34,11 @@ To use your ChatGPT subscription, choose **ChatGPT** under **Model source**, the
 
 To use Claude models on your Claude subscription, choose **Claude Code** under **Model source**. These runs use the Claude Code harness instead of Pi ([ADR 0010](docs/adr/0010-run-subscription-claude-through-claude-code-harness.md)): install the solver kit with `scripts/install-claude-code-kit.sh`, open its folder in a Claude desktop Code session, start the run here and type `/solve-run` there. Each run records its harness; compare models only within one harness. See [the runbook](docs/runbook.md#claude-code-harness).
 
+To use **Alibaba Cloud Model Studio**, [set the controller budget once](docs/runbook.md#alibaba-cloud-model-studio), then choose **Alibaba Cloud** and connect with a standard Singapore API key. Pick a Qwen model, reasoning effort and either one unscored case or the full benchmark. Both spend from the same allowance of up to $50. Cached input can incur separate charges even with a savings plan.
+
 To run with no internet, click **Prepare all cases** under **Offline readiness** while online, wait until every case is ready, then disconnect. Only local model servers work this way, including one on a direct cable. See [running with no internet](docs/runbook.md#running-with-no-internet).
 
-Execution starts only when you click **Run benchmark**. Connecting to an endpoint reads model metadata without generating output.
+Execution starts only when you click **Run benchmark** or **Run one case**. Connecting to an endpoint reads model metadata without generating output.
 
 The website is available only from the computer running it. The model endpoint can be on that computer or another reachable machine. If the server requires an API key, enter it under **Server credentials**.
 
@@ -78,7 +80,7 @@ Initial collector failure prevents a configured run from starting. Later disconn
 Pi attempts follow the inventory order, with preparation and grading running alongside them:
 
 1. **Prepare:** Missing baselines prepare oldest-PR-first within runtime families, independently of frozen Pi order. The first case may need an earlier seed; exact cached baselines skip that ancestry. Once its attempt starts, two workers prepare/check a four-case lookahead window. Cached artifacts hold the broken project, its Elixir/OTP version, compiled dependencies and initialized databases. Pi is attached separately. Existing artifacts and valid fixture checks are reused; the model is not used during setup.
-2. **Repair:** One Pi attempt runs at a time by default; the run's **Parallel attempts** setting allows up to 8 for hosted models. **Runs in a row** makes up to three full runs one after another, each with a random seed of its own. Pi is installed in `/opt/pi` and edits the project in `/workspace`, using your model endpoint and the supplied ticket prompt. Each attempt has its own fresh workspace, with separate PostgreSQL and ClickHouse containers for Plausible cases, and as many fresh workspaces wait for the next attempts.
+2. **Repair:** One Pi attempt runs at a time by default. **Parallel attempts** allows up to 8 where offered. Model Studio runs one attempt at a time. **Runs in a row** makes up to three full runs one after another. Each local run draws a random seed. Pi is installed in `/opt/pi` and edits the project in `/workspace`, using your model endpoint and the supplied ticket prompt. Each attempt has its own fresh workspace, with separate PostgreSQL and ClickHouse containers for Plausible cases, and as many fresh workspaces wait for the next attempts.
 3. **Grade:** The application saves Pi's patch and grades it in fresh containers while the next Pi attempt runs. There are as many graders as parallel attempts; if grading falls behind, the next attempt waits. Temporary containers are removed, while results and logs remain in the `benchmark-data` Docker volume.
 
 The case list shows preparation, workspace startup, Pi activity and grading separately. Cache messages explain reuse or rebuilding. A case that is not ready can still cause a wait; inventory order is preserved.

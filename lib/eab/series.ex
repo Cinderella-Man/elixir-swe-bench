@@ -18,7 +18,7 @@ defmodule Eab.Series do
     xtc_probability xtc_threshold typical_p repeat_last_n repeat_penalty presence_penalty
     frequency_penalty dry_multiplier dry_base dry_allowed_length dry_penalty_last_n
     dry_sequence_breakers mirostat mirostat_tau mirostat_eta samplers min_keep)
-  @api_backends ~w(openai_subscription anthropic claude_code)
+  @api_backends ~w(openai_subscription anthropic claude_code model_studio)
 
   def required, do: @required
 

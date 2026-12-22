@@ -70,7 +70,7 @@
   // Cards are sold by GiB, so a GPU's use is shown against its capacity in the same unit.
   const card = gpu => `${(gpu.used_bytes / 2**30).toFixed(1)} / ${(gpu.capacity_bytes / 2**30).toFixed(0)} GiB` +
     ` (${Math.round(100 * gpu.used_bytes / gpu.capacity_bytes)}%)`;
-  const hosted = r => ["openai_subscription", "anthropic", "claude_code"].includes(r.model.backend);
+  const hosted = r => ["openai_subscription", "anthropic", "claude_code", "model_studio"].includes(r.model.backend);
   const harness = r => r.harness.name === "claude_code" ? `Claude Code ${r.harness.version}` : `Pi ${r.harness.version}`;
   const scoreText = r => `${r.score_percent.toFixed(1)}%` + (r.interval_percent == null ? "" : ` ± ${r.interval_percent.toFixed(1)}`);
   const runsText = r => r.complete ? `${r.run_count} runs` :

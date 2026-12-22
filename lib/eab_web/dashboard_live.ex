@@ -10,6 +10,7 @@ defmodule EabWeb.DashboardLive do
     Model,
     ModelIdentity,
     ModelSource,
+    ModelStudio,
     Readiness,
     Results,
     Retention,
@@ -22,6 +23,7 @@ defmodule EabWeb.DashboardLive do
   }
 
   alias Eab.ClaudeCode.Broker
+  alias Eab.ModelStudio.Budget
 
   # A local run has no generated-token setting: the context window is its only limit (ADR 0016).
   @defaults %{
@@ -46,6 +48,9 @@ defmodule EabWeb.DashboardLive do
         local_url: "",
         local_key: "",
         claude_key: "",
+        studio_model: "qwen4-35b-a3b",
+        studio_budget: nil,
+        studio_case: "",
         provider: "local",
         accounts: Eab.ChatGPTAuth.accounts(),
         account: params["chatgpt"] || "",
@@ -55,6 +60,7 @@ defmodule EabWeb.DashboardLive do
         saved_settings: %{
           "local" => @defaults,
           "chatgpt" => subscription_defaults(),
+          "model_studio" => subscription_defaults(),
           "claude" => subscription_defaults(),
           "claude_code" => %{}
         },
@@ -244,6 +250,37 @@ defmodule EabWeb.DashboardLive do
      |> assign(url: "https://api.openai.com", key: "")
      |> discover_chatgpt()}
   end
+
+  def handle_event("provider", %{"provider" => "model_studio"}, socket) do
+    {:noreply,
+     socket
+     |> switch_provider("model_studio")
+     |> assign(url: "", models: [], key: "", studio_budget: Budget.status())
+     |> discover_studio()}
+  end
+
+  def handle_event(
+        "studio_model",
+        %{"model" => model},
+        %{assigns: %{provider: "model_studio"}} = socket
+      ) do
+    if model in ModelStudio.models() do
+      {:noreply, socket |> assign(studio_model: model) |> discover_studio()}
+    else
+      {:noreply, assign(socket, endpoint: nil, error: "Choose a supported Qwen model")}
+    end
+  end
+
+  def handle_event(
+        "studio_connect",
+        %{"key" => key},
+        %{assigns: %{provider: "model_studio"}} = socket
+      ) do
+    {:noreply, socket |> assign(key: String.trim(key)) |> discover_studio()}
+  end
+
+  def handle_event("studio_scope", %{"case" => id}, socket),
+    do: {:noreply, assign(socket, studio_case: id)}
 
   def handle_event("provider", %{"provider" => "claude"}, socket) do
     {:noreply,
@@ -531,18 +568,27 @@ defmodule EabWeb.DashboardLive do
 
   def handle_event("run", _, socket) do
     claude_code = socket.assigns.provider == "claude_code"
+    studio = socket.assigns.provider == "model_studio"
+    pilot = studio and socket.assigns.studio_case != "all"
 
     opts = [
-      runs: socket.assigns.runs_in_row,
+      runs: if(pilot, do: 1, else: socket.assigns.runs_in_row),
       pause_seconds: socket.assigns.pause_seconds,
-      parallel_attempts: socket.assigns.parallel,
+      parallel_attempts: if(studio, do: 1, else: socket.assigns.parallel),
       validation: socket.assigns.validation and claude_code,
       speed: socket.assigns.speed and socket.assigns.provider == "local",
       series: socket.assigns.contribution && socket.assigns.contribution["series_id"],
       check:
-        if(claude_code and socket.assigns.check_kind != "",
-          do: {socket.assigns.check_kind, socket.assigns.check_case}
-        )
+        cond do
+          pilot ->
+            {"dry_attempt", socket.assigns.studio_case}
+
+          claude_code and socket.assigns.check_kind != "" ->
+            {socket.assigns.check_kind, socket.assigns.check_case}
+
+          true ->
+            nil
+        end
     ]
 
     case Runs.start(socket.assigns.endpoint, socket.assigns.key, socket.assigns.settings, opts) do
@@ -834,6 +880,20 @@ defmodule EabWeb.DashboardLive do
     {:noreply, assign(socket, models: rows, detecting: false, error: nil)}
   end
 
+  def handle_async(
+        :discovery,
+        {:ok, {:ok, endpoint}},
+        %{assigns: %{provider: "model_studio"}} = socket
+      ) do
+    {:noreply,
+     assign(socket,
+       endpoint: endpoint,
+       detecting: false,
+       error: nil,
+       studio_budget: studio_budget(endpoint)
+     )}
+  end
+
   def handle_async(:discovery, {:ok, {:ok, endpoint}}, socket) do
     # The last source declared for this served file is offered again, not applied: a maker may
     # have replaced the file since, so declaring it looks the source up again.
@@ -939,6 +999,13 @@ defmodule EabWeb.DashboardLive do
          error: "Cache removal stopped; review the remaining artifacts before retrying"
        )}
 
+  def handle_async(
+        :discovery,
+        {:ok, {:error, error}},
+        %{assigns: %{provider: "model_studio"}} = socket
+      ),
+      do: {:noreply, assign(socket, key: "", detecting: false, error: error)}
+
   def handle_async(:discovery, {:ok, {:error, error}}, socket),
     do: {:noreply, assign(socket, detecting: false, error: error)}
 
@@ -961,6 +1028,12 @@ defmodule EabWeb.DashboardLive do
 
   def handle_info(:poll_log, socket) do
     Process.send_after(self(), :poll_log, 1_000)
+
+    socket =
+      if socket.assigns.provider == "model_studio",
+        do: assign(socket, studio_budget: studio_budget(socket.assigns.endpoint)),
+        else: socket
+
     {:noreply, load_log(socket)}
   end
 
@@ -1013,6 +1086,30 @@ defmodule EabWeb.DashboardLive do
       Map.put(socket.assigns.saved_settings, socket.assigns.provider, socket.assigns.settings)
 
     assign(socket, provider: provider, saved_settings: saved, settings: saved[provider])
+  end
+
+  defp studio_budget(nil), do: Budget.status()
+  defp studio_budget(endpoint), do: Budget.status(ModelStudio.maximum(endpoint))
+
+  defp discover_studio(socket) do
+    %{key: key, studio_model: model, settings: settings} = socket.assigns
+    choices = ModelStudio.efforts(model)
+
+    settings =
+      if settings["reasoning_effort"] in choices,
+        do: settings,
+        else: Map.put(settings, "reasoning_effort", hd(choices))
+
+    socket
+    |> cancel_async(:discovery)
+    |> assign(settings: settings, endpoint: nil, detecting: key != "", error: nil)
+    |> start_async(:discovery, fn ->
+      try do
+        {:ok, if(key != "", do: ModelStudio.discover(model, key))}
+      rescue
+        error -> {:error, Store.redact(Exception.message(error), key)}
+      end
+    end)
   end
 
   defp discover_claude(socket) do
@@ -1439,6 +1536,27 @@ defmodule EabWeb.DashboardLive do
                   </svg>
                   <span>Claude Code</span>
                 </label>
+                <label
+                  class={["provider-option", @provider == "model_studio" && "is-selected"]}
+                  title="Alibaba Cloud Model Studio"
+                >
+                  <input
+                    type="radio"
+                    name="provider"
+                    value="model_studio"
+                    checked={@provider == "model_studio"}
+                  />
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    aria-hidden="true"
+                  >
+                    <path d="M7 19a5 5 0 0 1-1-9.9 6.5 6.5 0 0 1 12.8 1.5A4.3 4.3 0 0 1 18 19Z" />
+                  </svg>
+                  <span>Alibaba Cloud</span>
+                </label>
               </div>
             </fieldset>
           </form>
@@ -1451,6 +1569,7 @@ defmodule EabWeb.DashboardLive do
                 "chatgpt" -> "ChatGPT settings"
                 "claude" -> "Claude settings"
                 "claude_code" -> "Claude Code settings"
+                "model_studio" -> "Alibaba Cloud Model Studio settings"
                 _ -> "Local server settings"
               end
             }
@@ -1487,6 +1606,77 @@ defmodule EabWeb.DashboardLive do
                 />
               </details>
             </form>
+            <div :if={@provider == "model_studio"} id="studio-connection" class="chatgpt-connection">
+              <p class="muted">Model Studio · Singapore</p>
+              <form id="studio-model-form" phx-change="studio_model">
+                <label for="studio-model">Qwen model</label>
+                <select id="studio-model" name="model">
+                  <option :for={id <- ModelStudio.models()} value={id} selected={id == @studio_model}>
+                    {id}
+                  </option>
+                </select>
+              </form>
+              <form :if={!@endpoint} id="studio-key-form" phx-submit="studio_connect">
+                <label for="studio-key">API key <span class="muted">· kept in memory</span></label>
+                <div class="input-row">
+                  <input id="studio-key" type="password" name="key" autocomplete="off" required />
+                  <button type="submit" class="secondary" disabled={@detecting}>Connect</button>
+                </div>
+              </form>
+              <form :if={@endpoint} phx-submit="studio_connect">
+                <input type="hidden" name="key" value="" />
+                <button class="secondary" type="submit">Disconnect key</button>
+              </form>
+              <p class="fine-print">
+                <a
+                  href="https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"
+                  target="_blank"
+                  rel="noreferrer"
+                >Singapore API keys</a>
+                ·
+                <a
+                  href="https://billing-cost.console.alibabacloud.com/resource/spn/overview"
+                  target="_blank"
+                  rel="noreferrer"
+                >Savings plan</a>
+              </p>
+              <div id="studio-budget" class="model-card" role="status">
+                <span class="badge">CONTROLLER BUDGET</span>
+                <div :if={@studio_budget[:limit]}>
+                  <p>
+                    <strong>{@studio_budget.remaining}</strong> available of {@studio_budget.limit}
+                  </p>
+                  <p class="fine-print">
+                    {@studio_budget.held} reserved · stops {@studio_budget.until}
+                  </p>
+                  <p :if={@endpoint} class="fine-print">
+                    Each call needs {Budget.usd(ModelStudio.maximum(@endpoint), :up)} available up front.
+                    Incomplete calls keep the full reservation.
+                  </p>
+                </div>
+                <p :if={@studio_budget.error} class="notice error">{@studio_budget.error}</p>
+                <p class="fine-print">
+                  Shared across all runs and keys. Cached input counts at full price and can be billed separately by Alibaba. Other apps' spending is invisible here.
+                </p>
+              </div>
+              <form id="studio-scope" phx-change="studio_scope">
+                <label for="studio-case">Run scope</label>
+                <select id="studio-case" name="case">
+                  <option value="" selected={@studio_case == ""}>Choose a case or full run</option>
+                  <option value="all" selected={@studio_case == "all"}>Full benchmark</option>
+                  <optgroup label="One unscored case">
+                    <option
+                      :for={spec <- @cases}
+                      value={spec["id"]}
+                      selected={@studio_case == spec["id"]}
+                    >
+                      {spec["id"]}
+                    </option>
+                  </optgroup>
+                </select>
+                <p class="fine-print">One attempt at a time. Single cases also use the budget.</p>
+              </form>
+            </div>
             <div :if={@provider == "claude"} class="chatgpt-connection" id="claude-connection">
               <p class="muted">
                 Connect with a Claude API key to choose a model. Usage is billed per token to the key's organization.
@@ -1661,12 +1851,28 @@ defmodule EabWeb.DashboardLive do
               <span class="badge">CONNECTED · {case @endpoint["backend"] do
                 "openai_subscription" -> "CHATGPT"
                 "anthropic" -> "CLAUDE API"
+                "model_studio" -> "MODEL STUDIO"
                 "claude_code" -> "CLAUDE CODE"
                 "strata" -> "STRATA"
                 "maya" -> "PROJECT MAYA"
                 _ -> "LLAMA.CPP"
               end}</span>
               <h3>{Eab.ModelIdentity.label(@endpoint)}</h3>
+              <dl :if={@provider == "model_studio"}>
+                <div>
+                  <dt>Context</dt><dd>{tokens(@endpoint["context"])} tokens</dd>
+                </div>
+                <div>
+                  <dt>Input ceiling / 1M</dt><dd>
+                    {Budget.usd(@endpoint["profile"]["input_nanos"] * 1_000_000, :up)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Output ceiling / 1M</dt><dd>
+                    {Budget.usd(@endpoint["profile"]["output_nanos"] * 1_000_000, :up)}
+                  </dd>
+                </div>
+              </dl>
               <dl :if={@provider == "claude_code"}>
                 <div>
                   <dt>Model ID</dt><dd>{@endpoint["model"]}</dd>
@@ -1799,6 +2005,18 @@ defmodule EabWeb.DashboardLive do
               </p>
             </div>
             <form id="settings" phx-change="settings">
+              <label :if={@provider == "model_studio"}>
+                Reasoning effort
+                <select id="studio-effort" name="settings[reasoning_effort]">
+                  <option
+                    :for={level <- ModelStudio.efforts(@studio_model)}
+                    value={level}
+                    selected={@settings["reasoning_effort"] == level}
+                  >
+                    {if level == "xhigh", do: "Extra high (xhigh)", else: String.capitalize(level)}
+                  </option>
+                </select>
+              </label>
               <label :if={@provider == "claude" and @endpoint}>
                 Effort
                 <select id="claude-effort" name="settings[reasoning_effort]">
@@ -1850,6 +2068,9 @@ defmodule EabWeb.DashboardLive do
                 <p :if={@provider == "chatgpt"} class="fine-print">
                   Full history is retained. The generated-token threshold is checked between completed responses and can be exceeded by one response. OpenAI controls context and response limits; seed and strict response caps are unavailable. Reasoning tokens count toward the threshold.
                 </p>
+                <p :if={@provider == "model_studio"} class="fine-print">
+                  The case allowance includes reasoning and is checked after each reply. The dollar limit is checked before every request.
+                </p>
                 <p :if={@provider == "claude"} class="fine-print">
                   Full history is retained. The generated-token threshold is checked between completed responses and can be exceeded by one response. The Claude API enforces the model's context window; seed is unavailable. Thinking tokens count toward the threshold and each response cap.
                 </p>
@@ -1869,7 +2090,7 @@ defmodule EabWeb.DashboardLive do
                   <label :for={
                     {key, title} <-
                       case @provider do
-                        provider when provider in ["chatgpt", "claude"] ->
+                        provider when provider in ["chatgpt", "claude", "model_studio"] ->
                           [{"max_tokens", "Generated-token threshold per case"}]
 
                         _ ->
@@ -1887,7 +2108,7 @@ defmodule EabWeb.DashboardLive do
                 </div>
               </details>
             </form>
-            <form id="parallel-form" phx-change="parallel">
+            <form :if={@provider != "model_studio"} id="parallel-form" phx-change="parallel">
               <label for="parallel-attempts">
                 Parallel attempts<input
                   id="parallel-attempts"
@@ -1902,7 +2123,11 @@ defmodule EabWeb.DashboardLive do
                 Cases worked on at once. Keep 1 for a model on a single local server; above 1, no elapsed times are recorded.
               </p>
             </form>
-            <form id="runs-in-row-form" phx-change="runs_in_row">
+            <form
+              :if={@provider != "model_studio" or @studio_case == "all"}
+              id="runs-in-row-form"
+              phx-change="runs_in_row"
+            >
               <label for="runs-in-row">
                 Runs in a row<input
                   id="runs-in-row"
@@ -1924,7 +2149,9 @@ defmodule EabWeb.DashboardLive do
                 />
               </label>
               <p class="fine-print">
-                Full runs made one after another, never at once. Each draws a random seed of its own. The runs not yet started are forgotten if the controller restarts.
+                Full runs start one after another.
+                <span :if={@provider == "local"}>Each draws a random seed of its own.</span>
+                Restarting the controller clears the queue.
               </p>
             </form>
             <form
@@ -1948,10 +2175,16 @@ defmodule EabWeb.DashboardLive do
             phx-click="run"
             disabled={
               is_nil(@endpoint) or @detecting or @cache_busy or busy?(@snapshot) or
+                (@provider == "model_studio" and
+                   (@studio_case == "" or not is_nil(@studio_budget.error))) or
                 @snapshot.cleaning or not is_nil(@snapshot.queue) or
                 not is_nil(@snapshot.cleanup_error)
             }
-          >{if @runs_in_row > 1, do: "Run benchmark #{@runs_in_row} times", else: "Run benchmark"}
+          >{cond do
+            @provider == "model_studio" and @studio_case not in ["", "all"] -> "Run one case"
+            @runs_in_row > 1 -> "Run benchmark #{@runs_in_row} times"
+            true -> "Run benchmark"
+          end}
           <span>↗</span></button>
           <div :if={@snapshot.queue} id="run-queue" class="notice" role="status">
             {queue_status(@snapshot)}

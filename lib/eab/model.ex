@@ -153,6 +153,9 @@ defmodule Eab.Model do
   def settings(endpoint, input \\ %{})
   def settings(%{"backend" => "openai_subscription"}, input), do: Eab.OpenAI.settings(input)
 
+  def settings(%{"backend" => "model_studio"} = endpoint, input),
+    do: Eab.ModelStudio.settings(endpoint, input)
+
   def settings(%{"backend" => "anthropic"} = endpoint, input),
     do: Eab.Anthropic.settings(endpoint, input)
 
@@ -197,7 +200,7 @@ defmodule Eab.Model do
 
   @doc "A model server the gateway counts and limits itself: llama.cpp, Strata or Project Maya."
   def local?(endpoint),
-    do: endpoint["backend"] not in ~w(openai_subscription anthropic claude_code)
+    do: endpoint["backend"] not in ~w(openai_subscription anthropic claude_code model_studio)
 
   def count(endpoint, key, payload) do
     {route, field} =
@@ -322,6 +325,9 @@ defmodule Eab.Model do
 
   def unchanged!(%{"backend" => "openai_subscription"} = endpoint, _key),
     do: Eab.OpenAI.unchanged!(endpoint)
+
+  def unchanged!(%{"backend" => "model_studio"} = endpoint, key),
+    do: Eab.ModelStudio.unchanged!(endpoint, key)
 
   def unchanged!(%{"backend" => "anthropic"} = endpoint, key),
     do: Eab.Anthropic.unchanged!(endpoint, key)

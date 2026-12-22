@@ -122,6 +122,38 @@ defmodule Eab.PiGateway do
     end
   end
 
+  defp exchange(frame, %{endpoint: %{"backend" => "model_studio"}} = state) do
+    step = state.calls |> Integer.to_string() |> String.pad_leading(4, "0")
+
+    files = %{
+      request: "#{state.prefix}/request-#{step}.json",
+      response: "#{state.prefix}/response-#{step}.sse"
+    }
+
+    Activity.note("Checking Model Studio pricing and budget for call #{state.calls + 1}")
+
+    {body, usage} =
+      Eab.ModelStudio.generate(state.endpoint, state.key, state.settings, frame["body"], files)
+
+    Store.write("#{state.prefix}/usage-#{step}.json", usage, state.key)
+
+    state = %{
+      state
+      | calls: state.calls + 1,
+        generated_tokens: state.generated_tokens + usage["output_tokens"],
+        peak_context: ContextSize.peak(state.peak_context, usage)
+    }
+
+    persist(state)
+    state.emit.("Pi: call #{state.calls}, #{state.generated_tokens} generated tokens")
+    {reply(frame, 200, "text/event-stream", body), state}
+  rescue
+    error ->
+      message = Store.redact(Exception.message(error), state.key)
+      Store.write("#{state.prefix}/provider-error.json", %{"message" => message}, state.key)
+      error_reply(frame, state, message)
+  end
+
   defp exchange(frame, state) do
     budget = state.settings["max_tokens"]
     remaining = if is_integer(budget), do: budget - state.generated_tokens

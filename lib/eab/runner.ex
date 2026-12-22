@@ -117,14 +117,19 @@ defmodule Eab.Runner do
       Application.get_env(:eab, :pipeline, [])
       |> Keyword.put(:preparation_plan, Preparation.plan(pending))
       |> Keyword.put(:parallel, run["parallel_attempts"] || 1)
+      |> Keyword.put(:stop_on_attempt_error, endpoint["backend"] == "model_studio")
 
-    results = Pipeline.run(pending, callbacks, pipeline_opts)
+    case Pipeline.run(pending, callbacks, pipeline_opts) do
+      {:error, message} ->
+        {:error, Store.redact(message, key)}
 
-    verify!(release, endpoint, key, nil, check_model)
+      results ->
+        verify!(release, endpoint, key, nil, check_model)
 
-    if Enum.all?(results ++ Map.values(recovery.retained), &(&1["status"] == "completed")),
-      do: :ok,
-      else: {:error, "One or more cases could not be evaluated. See their saved errors."}
+        if Enum.all?(results ++ Map.values(recovery.retained), &(&1["status"] == "completed")),
+          do: :ok,
+          else: {:error, "One or more cases could not be evaluated. See their saved errors."}
+    end
   end
 
   defp baseline(run, id, key, emit) do
