@@ -530,6 +530,81 @@ defmodule Eab.ModelStudioTest do
     assert Budget.status().held == "$0.00"
   end
 
+  test "a streamed 403 explains the provider denial without disclosing the key", %{prefix: prefix} do
+    Budget.initialize!(5000, @future)
+
+    mock(
+      fn opts ->
+        response = %{status: 403, private: %{}, headers: %{"x-request-id" => ["req-403"]}}
+        into = opts[:into]
+
+        {:cont, acc} =
+          into.({:data, ~s({"error":{"code":"AccessDenied.Unpurchased",)}, {nil, response})
+
+        {:cont, {_, reply}} =
+          into.({:data, ~s("message":"Access to model denied. #{@key}"}})}, acc)
+
+        {:ok, reply}
+      end,
+      "4.24",
+      "global"
+    )
+
+    endpoint = ModelStudio.discover(@model, @key, "global", @fr_host)
+    s = Pi.state(endpoint, @key, Model.settings(endpoint), prefix, fn _ -> :ok end, false)
+    {reply, failed} = PiGateway.request(@frame, s)
+    assert reply["status"] == 502
+    assert failed.error =~ "HTTP 403"
+    assert failed.error =~ "AccessDenied.Unpurchased"
+    assert failed.error =~ "activation"
+    assert failed.error =~ "Access to model denied."
+    refute reply["body"] =~ @key
+
+    assert %{"request_id" => "req-403", "code" => "AccessDenied.Unpurchased", "status" => 403} =
+             details = Store.read("#{prefix}/provider-error.json")
+
+    assert details == Store.read("#{prefix}/provider-error-0000.json")
+    refute File.read!(Store.path("#{prefix}/provider-error.json")) =~ @key
+    assert Budget.status().held == "$4.24"
+  end
+
+  test "catalog errors use DashScope fields and leave the budget alone" do
+    Budget.initialize!(5000, @future)
+
+    Application.put_env(:eab, :http_request, fn opts ->
+      assert opts[:method] == :get
+
+      {:ok,
+       %{
+         status: 403,
+         body: %{
+           "code" => "Model.AccessDenied",
+           "message" => "Denied #{@key}",
+           "request_id" => "req-42"
+         }
+       }}
+    end)
+
+    error = assert_raise Eab.ModelStudio.Error, fn -> ModelStudio.discover(@model, @key) end
+    assert error.message =~ "Model.AccessDenied"
+    assert error.message =~ "Denied [REDACTED]"
+    assert error.request_id == "req-42"
+    refute inspect(error) =~ @key
+    assert Budget.status().held == "$0.00"
+  end
+
+  test "a non-JSON rejection keeps its HTTP status and does not echo the response", %{
+    prefix: prefix
+  } do
+    Budget.initialize!(5000, @future)
+    mock(fn _ -> {:ok, %{status: 403, body: "<html>private #{@key}</html>"}} end)
+    {reply, failed} = PiGateway.request(@frame, state(prefix))
+    assert failed.error =~ "HTTP 403"
+    refute reply["body"] =~ "private"
+    refute File.read!(Store.path("#{prefix}/provider-error.json")) =~ @key
+    assert Budget.status().held == "$4.50"
+  end
+
   test "failed and ambiguous generations are never retried or refunded", %{prefix: prefix} do
     parent = self()
     Budget.initialize!(5000, @future)

@@ -175,7 +175,9 @@ Optionally, set a controller default with the following command, replacing the e
 docker compose exec -T benchmark bin/eab rpc 'Eab.ModelStudio.Workspace.configure!("global", "ws-example.eu-central-1.maas.aliyuncs.com")'
 ```
 
-Select a model and click **Connect**. Connecting queries [model metadata](https://www.alibabacloud.com/help/en/model-studio/list-models) without generating a response. The menu shows reviewed candidates for that deployment, including snapshots. Access depends on the workspace. The controller checks the model ID, function calling, context window and price tiers on connection and before generation. A missing quote, unknown price category or increase beyond the reviewed ceiling blocks the call. Requests use the OpenAI-compatible Chat Completions API.
+Select a model and click **Connect**. Connecting queries [model metadata](https://www.alibabacloud.com/help/en/model-studio/list-models) without generating a response. The menu shows reviewed candidates for that deployment, including snapshots. A successful connection confirms catalog access. Alibaba checks inference access separately when the run sends its first request. The controller checks the model ID, function calling, context window and price tiers on connection and before generation. A missing quote, unknown price category or increase beyond the reviewed ceiling blocks the call. Requests use the OpenAI-compatible Chat Completions API.
+
+If a call fails, open **Provider error details** in the case evidence and match the request ID or time and model in **Model logs** for that region. Pi may display a 502 around an upstream HTTP 403. Check Alibaba's [error code guide](https://www.alibabacloud.com/help/en/model-studio/error-code) before retrying. For `AccessDenied.Unpurchased`, check service activation and eligibility in the regional console. If **Some Features Restricted** reports a security check failure, follow the account notice or contact Alibaba support with the request ID. Keep the API key private. Each new inference attempt requires another reservation.
 
 | Model examples | Dashboard reasoning choices |
 | --- | --- |

@@ -1719,11 +1719,20 @@ defmodule EabWeb.DashboardLive do
                 <button class="secondary" type="submit">Disconnect key</button>
               </form>
               <p class="fine-print">
+                Connect checks the model catalog and prices. Alibaba checks inference access on the first request.
+              </p>
+              <p class="fine-print">
                 <a
                   href={"https://modelstudio.console.alibabacloud.com/#{Workspace.region(@studio_site)}/settings/api-key"}
                   target="_blank"
                   rel="noreferrer"
                 >{if @studio_site == "international", do: "Singapore", else: "Frankfurt"} API keys</a>
+                ·
+                <a
+                  href={"https://modelstudio.console.alibabacloud.com/#{Workspace.region(@studio_site)}/model/logs/auditLog"}
+                  target="_blank"
+                  rel="noreferrer"
+                >Model logs</a>
                 ·
                 <a
                   href="https://billing-cost.console.alibabacloud.com/resource/spn/overview"

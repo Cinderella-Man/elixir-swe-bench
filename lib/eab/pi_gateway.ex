@@ -148,6 +148,13 @@ defmodule Eab.PiGateway do
     state.emit.("Pi: call #{state.calls}, #{state.generated_tokens} generated tokens")
     {reply(frame, 200, "text/event-stream", body), state}
   rescue
+    error in Eab.ModelStudio.Error ->
+      step = state.calls |> Integer.to_string() |> String.pad_leading(4, "0")
+      details = Map.take(error, [:message, :status, :code, :request_id])
+      Store.write("#{state.prefix}/provider-error-#{step}.json", details, state.key)
+      Store.write("#{state.prefix}/provider-error.json", details, state.key)
+      error_reply(frame, state, Store.redact(Exception.message(error), state.key))
+
     error ->
       message = Store.redact(Exception.message(error), state.key)
       Store.write("#{state.prefix}/provider-error.json", %{"message" => message}, state.key)

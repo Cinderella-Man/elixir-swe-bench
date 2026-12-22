@@ -45,6 +45,14 @@ defmodule EabWeb.ModelStudioTest do
     {:ok, view, _} = live(build_conn(), "/")
     view |> form("#provider-choice", provider: "model_studio") |> render_change()
     assert has_element?(view, "#studio-site option[value=global][selected]")
+
+    assert has_element?(
+             view,
+             "#studio-connection a[href$='/eu-central-1/model/logs/auditLog']",
+             "Model logs"
+           )
+
+    assert has_element?(view, "#studio-connection", "Connect checks the model catalog")
     assert has_element?(view, "#studio-host[value='#{host}']")
     assert has_element?(view, "#studio-model option[value='glm-5.3']")
     view |> form("#studio-key-form", host: "example.com", key: @key) |> render_submit()
@@ -71,6 +79,13 @@ defmodule EabWeb.ModelStudioTest do
     view |> form("#studio-site-form", site: "international") |> render_change()
     render_async(view, 5000)
     refute has_element?(view, "#studio-host")
+
+    assert has_element?(
+             view,
+             "#studio-connection a[href$='/ap-southeast-1/model/logs/auditLog']",
+             "Model logs"
+           )
+
     assert has_element?(view, "#studio-budget", "$50.00")
     refute_received {:request, _, _, _, _}
     refute File.read!(Eab.Store.path("model-studio/default-workspace.json")) =~ @key

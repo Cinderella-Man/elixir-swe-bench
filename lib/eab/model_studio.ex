@@ -4,7 +4,7 @@ defmodule Eab.ModelStudio do
   Discovery and generation use the same validated origin. Pi never receives the key.
   """
   alias Eab.{Activity, Model, Store}
-  alias Eab.ModelStudio.{Budget, Catalog, Workspace}
+  alias Eab.ModelStudio.{Budget, Catalog, Error, Workspace}
 
   def models(site \\ "international"), do: Catalog.models(site)
   def efforts(id, site \\ "international"), do: elem(Catalog.spec!(site, id), 1)
@@ -351,14 +351,18 @@ defmodule Eab.ModelStudio do
         ]
 
     case transport.(options) do
-      {:ok, %{status: 200, private: %{eab_chunks: chunks}}} ->
-        chunks |> Enum.reverse() |> IO.iodata_to_binary() |> Store.redact(key)
+      {:ok, %{status: status} = response} ->
+        body =
+          case response do
+            %{private: %{eab_chunks: chunks}} -> chunks |> Enum.reverse() |> IO.iodata_to_binary()
+            _ -> Map.get(response, :body)
+          end
 
-      {:ok, %{status: 200, body: body}} ->
-        Store.scrub(body, key)
-
-      {:ok, %{status: status}} ->
-        raise "Model Studio rejected the request (HTTP #{status}). Check key, model permissions and quotas."
+        if status == 200 do
+          Store.scrub(body, key)
+        else
+          raise Error.from_response(status, body, Map.get(response, :headers), key)
+        end
 
       _ ->
         raise "Model Studio connection failed. The request was not replayed."
